@@ -138,7 +138,7 @@ impl BuildRunner {
                 Ok(p) => p,
                 Err(_) => return,
             },
-            _ = &mut cancel_rx => {
+            _ = &mut *cancel_rx => {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
                 self.finish(&job, &mut build, &log_ch, BuildStatus::Aborted, None, 0).await;
                 return;
@@ -190,8 +190,6 @@ impl BuildRunner {
         }
 
         // Step 1: Optional Git sync
-        let mut git_commit = None;
-        let mut git_msg = None;
         if let Some(ref repo_url) = job.git_url.as_deref().filter(|u| !u.trim().is_empty()) {
             let branch = build
                 .git_branch
@@ -206,19 +204,17 @@ impl BuildRunner {
 
             match sync_git_repo(&workspace, repo_url, branch, &mut log_file, &log_ch, &mut cancel_rx).await {
                 Ok((commit, msg)) => {
-                    git_commit = commit;
-                    git_msg = msg;
                     let _ = self
                         .storage
                         .update_build_git_info(
                             build.id,
                             Some(branch),
-                            git_commit.as_deref(),
-                            git_msg.as_deref(),
+                            commit.as_deref(),
+                            msg.as_deref(),
                         )
                         .await;
-                    build.git_commit = git_commit.clone();
-                    build.git_message = git_msg.clone();
+                    build.git_commit = commit;
+                    build.git_message = msg;
                 }
                 Err(status) => {
                     let dur = started.elapsed().as_millis() as i64;
@@ -241,7 +237,7 @@ impl BuildRunner {
         if let Some(ref b) = build.git_branch {
             envs.insert("GIT_BRANCH".into(), b.clone());
         }
-        if let Some(ref c) = git_commit {
+        if let Some(ref c) = build.git_commit {
             envs.insert("GIT_COMMIT".into(), c.clone());
         }
 
@@ -487,7 +483,7 @@ async fn run_shell_command(
             break;
         }
         tokio::select! {
-            _ = &mut cancel_rx => {
+            _ = &mut *cancel_rx => {
                 let _ = child.kill().await;
                 let _ = write_log(log_file, log_ch, "\x1b[33m[anvil]\x1b[0m Build aborted by user").await;
                 return Err(BuildStatus::Aborted);
