@@ -1,0 +1,167 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::models::{Build, JobKind, JobParam, UserRole};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub username: String,
+    pub role: UserRole,
+    pub access_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    pub password: String,
+    pub role: UserRole,
+    #[serde(default)]
+    pub access_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateUserRequest {
+    pub role: Option<UserRole>,
+    pub access_roles: Option<Vec<String>>,
+    pub disabled: Option<bool>,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertJobRequest {
+    pub name: String,
+    #[serde(default = "default_view")]
+    pub view_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_job_kind")]
+    pub kind: JobKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub git_url: Option<String>,
+    #[serde(default = "default_branch")]
+    pub git_branch: String,
+    pub maven_args: Option<String>,
+    pub shell_script: String,
+    pub ssh_target_id: Option<Uuid>,
+    #[serde(default)]
+    pub params: Vec<JobParam>,
+    #[serde(default = "default_days_to_keep")]
+    pub days_to_keep: i32,
+    #[serde(default = "default_num_to_keep")]
+    pub num_to_keep: i32,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub wx_notify: bool,
+    pub wx_webhook: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TriggerBuildRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    pub git_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TriggerBuildResponse {
+    pub build: Build,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertSshTargetRequest {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default = "default_ssh_user")]
+    pub username: String,
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub remote_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportJenkinsRequest {
+    pub jenkins_home: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportJenkinsResponse {
+    pub imported: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthResponse {
+    pub name: String,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub active_builds: usize,
+    pub queued_builds: usize,
+    pub max_executors: usize,
+    pub job_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitLabWebhookPayload {
+    pub object_kind: Option<String>,
+    #[serde(rename = "ref")]
+    pub git_ref: Option<String>,
+    pub project: Option<GitLabProject>,
+    pub user_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitLabProject {
+    pub git_http_url: Option<String>,
+    pub git_ssh_url: Option<String>,
+    pub name: Option<String>,
+}
+
+fn default_view() -> String {
+    "all".to_string()
+}
+fn default_job_kind() -> JobKind {
+    JobKind::Shell
+}
+fn default_true() -> bool {
+    true
+}
+fn default_branch() -> String {
+    "dev".to_string()
+}
+fn default_days_to_keep() -> i32 {
+    7
+}
+fn default_num_to_keep() -> i32 {
+    10
+}
+fn default_timeout_secs() -> u64 {
+    1800
+}
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_ssh_user() -> String {
+    "root".to_string()
+}

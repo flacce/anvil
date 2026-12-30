@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#060a12" />
+  <title>Anvil</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="login-view" class="center-wrap hidden">
+    <form id="login-form" class="card login-card">
+      <div class="brand">Anvil <span>CI</span></div>
+      <p class="muted">单二进制轻量 CI/CD 控制台</p>
+      <input id="login-user" type="text" placeholder="用户名" autocomplete="username" required />
+      <input id="login-pass" type="password" placeholder="密码" autocomplete="current-password" required />
+      <button type="submit" class="btn primary">登录</button>
+      <p id="login-err" class="err"></p>
+    </form>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="brand">Anvil <span>CI</span></div>
+      <div id="health-pill" class="pill">加载中...</div>
+      <div class="spacer"></div>
+      <button id="btn-import" class="btn ghost hidden">导入 Jenkins</button>
+      <button id="btn-new-job" class="btn primary hidden">新建任务</button>
+      <span id="user-badge" class="muted"></span>
+      <button id="btn-logout" class="btn ghost">退出</button>
+    </header>
+
+    <main class="container">
+      <div id="view-tabs" class="tabs"></div>
+      <div id="job-grid" class="grid"></div>
+    </main>
+  </div>
+
+  <div id="log-modal" class="modal hidden">
+    <div class="modal-panel wide">
+      <div class="modal-head">
+        <strong id="log-title">构建日志</strong>
+        <div class="spacer"></div>
+        <span id="log-status" class="pill">running</span>
+        <button id="btn-cancel-build" class="btn danger hidden">取消构建</button>
+        <button id="btn-close-log" class="btn ghost">关闭</button>
+      </div>
+      <pre id="log-output" class="terminal"></pre>
+    </div>
+  </div>
+
+  <div id="job-modal" class="modal hidden">
+    <form id="job-form" class="modal-panel">
+      <div class="modal-head">
+        <strong>新建 / 编辑任务</strong>
+        <div class="spacer"></div>
+        <button type="button" id="btn-close-job" class="btn ghost">关闭</button>
+      </div>
+      <div class="form-grid">
+        <label>任务名<input name="name" required /></label>
+        <label>视图<input name="view_name" value="backend" /></label>
+        <label>类型
+          <select name="kind">
+            <option value="maven">Maven 微服务</option>
+            <option value="frontend">Frontend / 小程序</option>
+            <option value="shell">Shell 运维脚本</option>
+          </select>
+        </label>
+        <label>分支<input name="git_branch" value="dev" /></label>
+        <label class="full">Git URL<input name="git_url" placeholder="https://git.example.com/org/repo.git" /></label>
+        <label class="full">Maven 参数 (可选)<input name="maven_args" placeholder="clean package -DskipTests" /></label>
+        <label class="full">Shell 脚本<textarea name="shell_script" rows="6" required></textarea></label>
+        <label>保留天数<input name="days_to_keep" type="number" value="7" /></label>
+        <label>保留份数<input name="num_to_keep" type="number" value="10" /></label>
+      </div>
+      <div class="modal-foot">
+        <button type="submit" class="btn primary">保存任务</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

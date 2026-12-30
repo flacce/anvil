@@ -1,0 +1,225 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    Admin,
+    User,
+}
+
+impl UserRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("admin") {
+            Self::Admin
+        } else {
+            Self::User
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    pub role: UserRole,
+    /// Named RBAC role patterns matching Jenkins `RoleBasedAuthorizationStrategy` (e.g. `java`, `web`, `xlc`, `全部`).
+    pub access_roles: Vec<String>,
+    pub disabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Jenkins-style role-based job visibility rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RbacRole {
+    pub name: String,
+    /// Regex pattern matching job names (e.g. `^(backend|api|svc)-.*`, `.*web.*`).
+    pub job_pattern: String,
+    pub can_build: bool,
+    pub can_edit: bool,
+    pub can_cancel: bool,
+}
+
+impl RbacRole {
+    pub fn matches_job(&self, job_name: &str) -> bool {
+        if self.job_pattern == "*" || self.job_pattern == ".*" {
+            return true;
+        }
+        Regex::new(&self.job_pattern)
+            .map(|re| re.is_match(job_name))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Maven,
+    Frontend,
+    Shell,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maven => "maven",
+            Self::Frontend => "frontend",
+            Self::Shell => "shell",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "maven" => Self::Maven,
+            "frontend" | "node" | "web" => Self::Frontend,
+            _ => Self::Shell,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobParam {
+    pub name: String,
+    #[serde(default)]
+    pub default_value: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: Uuid,
+    pub name: String,
+    pub view_name: String,
+    pub description: String,
+    pub kind: JobKind,
+    pub enabled: bool,
+    /// Git repository URL (optional for pure shell/ops jobs like `canal-reset-bin-log`).
+    pub git_url: Option<String>,
+    pub git_branch: String,
+    /// Optional Maven goals/args (e.g. `clean package -DskipTests -pl module-api -am`).
+    pub maven_args: Option<String>,
+    /// Main shell commands executed after SCM checkout & optional Maven step.
+    pub shell_script: String,
+    /// Optional remote SSH publish target ID (replaces `publish-over-ssh`).
+    pub ssh_target_id: Option<Uuid>,
+    pub params: Vec<JobParam>,
+    /// Retention policy (matching Jenkins `daysToKeep` / `numToKeep`).
+    pub days_to_keep: i32,
+    pub num_to_keep: i32,
+    pub timeout_secs: u64,
+    /// Whether to push build notifications to WeChat Work.
+    pub wx_notify: bool,
+    pub wx_webhook: Option<String>,
+    pub last_build_number: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildStatus {
+    Queued,
+    Running,
+    Success,
+    Failed,
+    Aborted,
+}
+
+impl BuildStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "success" => Self::Success,
+            "aborted" => Self::Aborted,
+            _ => Self::Failed,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Success | Self::Failed | Self::Aborted)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Build {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub job_name: String,
+    pub build_number: i64,
+    pub status: BuildStatus,
+    pub triggered_by: String,
+    pub trigger_source: String,
+    pub git_branch: Option<String>,
+    pub git_commit: Option<String>,
+    pub git_message: Option<String>,
+    pub params: BTreeMap<String, String>,
+    pub exit_code: Option<i32>,
+    pub log_path: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshTarget {
+    pub id: Uuid,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Optional local private key path (secrets are never stored in plaintext responses).
+    pub key_path: Option<String>,
+    pub remote_dir: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeChatConfig {
+    pub enabled: bool,
+    pub default_webhook: String,
+    pub public_base_url: String,
+}
+
+impl Default for WeChatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_webhook: String::new(),
+            public_base_url: "http://127.0.0.1:8081".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub job: Job,
+    pub last_build: Option<Build>,
+    pub active_build_id: Option<Uuid>,
+}

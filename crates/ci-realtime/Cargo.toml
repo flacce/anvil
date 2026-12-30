@@ -1,0 +1,11 @@
+[package]
+name = "ci-realtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ci-common.workspace = true
+dashmap.workspace = true
+tokio.workspace = true
+uuid.workspace = true

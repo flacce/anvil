@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ci-common",
+    "crates/ci-storage",
+    "crates/ci-runner",
+    "crates/ci-realtime",
+    "crates/ci-webui",
+    "crates/ci-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ci-common = { path = "crates/ci-common" }
+ci-storage = { path = "crates/ci-storage" }
+ci-runner = { path = "crates/ci-runner" }
+ci-realtime = { path = "crates/ci-realtime" }
+ci-webui = { path = "crates/ci-webui" }
+
+# Async runtime & networking
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync", "time"] }
+futures-util = "0.3.34"
+
+# HTTP server & client
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower-http = { version = "0.6.11", features = ["cors", "trace", "compression-br", "compression-gzip", "limit"] }
+http = "1.6.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+
+# Storage & concurrency
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "chrono", "uuid", "json"] }
+dashmap = "6.2.1"
+
+# Auth, crypto & compression
+argon2 = "0.6.0"
+jsonwebtoken = "12.0.0"
+sha2 = "0.11.3"
+brotli = "9.1.5"
+flate2 = "1.1.11"
+hex = "0.4.3"
+rand = "0.9.5"
+
+# Serialization, parsing & utilities
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+regex = "1.13.2"
+
+# CLI, errors & observability
+clap = { version = "4.6.10", features = ["derive", "env"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
