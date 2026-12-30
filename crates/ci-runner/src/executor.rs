@@ -138,7 +138,7 @@ impl BuildRunner {
                 Ok(p) => p,
                 Err(_) => return,
             },
-            _ = &mut *cancel_rx => {
+            _ = &mut cancel_rx => {
                 self.queued.fetch_sub(1, Ordering::Relaxed);
                 self.finish(&job, &mut build, &log_ch, BuildStatus::Aborted, None, 0).await;
                 return;
