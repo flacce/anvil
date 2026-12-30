@@ -14,7 +14,6 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use crate::wechat::send_build_notification;
 
@@ -381,8 +380,9 @@ impl BuildRunner {
 async fn write_log(
     file: &mut fs::File,
     ch: &BuildLogChannel,
-    line: String,
+    line: impl Into<String>,
 ) -> std::io::Result<()> {
+    let line = line.into();
     file.write_all(line.as_bytes()).await?;
     file.write_all(b"\n").await?;
     file.flush().await?;
