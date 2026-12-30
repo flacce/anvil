@@ -67,14 +67,14 @@ pub async fn import_jenkins_home(
 pub fn parse_freestyle_config(name: &str, xml: &str) -> UpsertJobRequest {
     let git_url = extract_tag(xml, "url")
         .filter(|u| u.starts_with("http") || u.starts_with("git@"));
-    let git_branch = extract_tag(xml, "name")
-        .filter(|b| b.starts_with("*/") || b.starts_with("refs/"))
+    let git_branch = extract_tag_in_block(xml, "hudson.plugins.git.BranchSpec", "name")
         .map(|b| {
             b.trim_start_matches("*/")
                 .trim_start_matches("refs/heads/")
                 .trim_start_matches("refs/remotes/origin/")
                 .to_string()
         })
+        .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "dev".to_string());
 
     let description = extract_tag(xml, "description").unwrap_or_default();
