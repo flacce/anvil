@@ -1,9 +1,9 @@
-use argon2::password_hash::SaltString;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use chrono::Utc;
 use ci_common::{AppError, AppResult, UserRole};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -31,8 +31,10 @@ impl JwtService {
             return Err(AppError::Internal("JWT secret too short".to_string()));
         }
         Ok(Self {
-            encoding: EncodingKey::from_secret(secret.as_bytes()),
-            decoding: DecodingKey::from_secret(secret.as_bytes()),
+            encoding: EncodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| AppError::Internal(format!("invalid JWT encoding key: {e}")))?,
+            decoding: DecodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| AppError::Internal(format!("invalid JWT decoding key: {e}")))?,
             ttl_secs,
         })
     }
@@ -53,12 +55,12 @@ impl JwtService {
             iat: now as usize,
             exp: (now + self.ttl_secs) as usize,
         };
-        encode(&Header::default(), &claims, &self.encoding)
+        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
             .map_err(|e| AppError::Internal(format!("jwt encode failed: {e}")))
     }
 
     pub fn verify(&self, token: &str) -> AppResult<Claims> {
-        let mut validation = Validation::default();
+        let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
         decode::<Claims>(token, &self.decoding, &validation)
             .map(|data| data.claims)
@@ -67,9 +69,8 @@ impl JwtService {
 }
 
 pub fn hash_password(password: &str) -> AppResult<String> {
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| AppError::Internal(format!("password hash failed: {e}")))
 }
@@ -77,7 +78,11 @@ pub fn hash_password(password: &str) -> AppResult<String> {
 pub fn verify_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash)
         .ok()
-        .and_then(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).ok())
+        .and_then(|parsed| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .ok()
+        })
         .is_some()
 }
 
