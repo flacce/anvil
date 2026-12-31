@@ -42,9 +42,20 @@ pub fn classify_line(plain: &str) -> &'static str {
         || upper.contains("EXCEPTION")
         || upper.contains("TRACEBACK")
         || upper.contains("BUILD FAILURE")
+        || plain.contains("致命错误")
+        || plain.contains("错误：")
+        || plain.contains("错误:")
+        || plain.contains("失败")
+        || plain.contains("异常")
+        || plain.contains("没有那个设备或地址")
+        || plain.contains("权限被拒绝")
+        || plain.contains("未找到")
     {
         "is-error"
-    } else if upper.contains("WARN") || upper.contains("DEPRECATED") {
+    } else if upper.contains("WARN")
+        || upper.contains("DEPRECATED")
+        || plain.contains("警告")
+    {
         "is-warn"
     } else {
         ""

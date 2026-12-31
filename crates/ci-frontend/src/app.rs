@@ -448,11 +448,13 @@ impl AppCtx {
     fn load_users_and_roles(self) {
         let tok = self.token.get_untracked();
         spawn_local(async move {
-            if let Ok(list) = get_json::<Vec<User>>("/api/admin/users", &tok).await {
-                self.users.set(list);
+            match get_json::<Vec<User>>("/api/admin/users", &tok).await {
+                Ok(list) => self.users.set(list),
+                Err(e) => self.toast(format!("加载用户列表失败: {e}"), "err"),
             }
-            if let Ok(list) = get_json::<Vec<RbacRole>>("/api/admin/roles", &tok).await {
-                self.roles.set(list);
+            match get_json::<Vec<RbacRole>>("/api/admin/roles", &tok).await {
+                Ok(list) => self.roles.set(list),
+                Err(e) => self.toast(format!("加载角色列表失败: {e}"), "err"),
             }
         });
     }
@@ -1089,7 +1091,7 @@ fn CockpitShell(ctx: AppCtx) -> impl IntoView {
                         <input
                             id="global-search"
                             type="text"
-                            placeholder="搜索任务名、分支、描述... (Ctrl+K)"
+                            placeholder="搜索任务名、分支、描述..."
                             prop:value=move || ctx.search.get()
                             on:input=move |ev| ctx.search.set(event_target_value(&ev))
                         />
@@ -1307,7 +1309,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                             let log_num = if item.active_build_id.is_some() { None } else { item.last_build.as_ref().map(|b| b.build_number) };
                                             let log_name = item.job.name.clone();
                                             let log_st = st.to_string();
-                                            let desc = item.job.description.clone();
+                                            let desc = item.job.description.trim_start_matches('#').trim().to_string();
                                             let vname = item.job.view_name.clone();
                                             let last_info = item.last_build.as_ref().map(|b| format!("{} · {}", b.triggered_by, fmt_rel_time(&b.created_at.to_rfc3339()))).unwrap_or_else(|| "—".to_string());
                                             let last_dur = item.last_build.as_ref().map(|b| fmt_duration(b.duration_ms)).unwrap_or_else(|| "—".to_string());
@@ -1326,8 +1328,8 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                     </td>
                                                     <td><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
                                                     <td class="mono xs">{item.job.git_branch.clone()}</td>
-                                                    <td class="xs muted">{last_info}</td>
-                                                    <td class="mono xs">{last_dur}</td>
+                                                    <td class="xs muted nowrap">{last_info}</td>
+                                                    <td class="mono xs nowrap">{last_dur}</td>
                                                     <td class="right">
                                                         <div class="row-actions">
                                                             {let j1_id = item.job.id; view! {
@@ -1373,7 +1375,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                 let log_num = if item.active_build_id.is_some() { None } else { item.last_build.as_ref().map(|b| b.build_number) };
                                 let log_st = st.to_string();
                                 let desc = if !item.job.description.is_empty() {
-                                    item.job.description.clone()
+                                    item.job.description.trim_start_matches('#').trim().to_string()
                                 } else {
                                     item.job.git_url.clone().unwrap_or_else(|| "纯 Shell / 运维脚本".to_string())
                                 };
@@ -1561,41 +1563,47 @@ fn UsersPage(ctx: AppCtx) -> impl IntoView {
                 <button class="btn ghost sm" on:click=move |_| { ctx.editing_role.set(None); ctx.role_modal_open.set(true); }>"+ 新增/更新角色"</button>
                 <button class="btn primary sm" on:click=move |_| { ctx.editing_user.set(None); ctx.user_modal_open.set(true); }>"+ 新建用户"</button>
             </div>
-            <div class="two-col">
+            <div class="users-stack">
                 <div class="panel">
                     <div class="panel-head"><strong>"用户列表"</strong></div>
                     <div class="table-wrap">
                         <table class="data-table">
                             <thead><tr><th>"用户名"</th><th>"系统角色"</th><th>"RBAC 组"</th><th>"状态"</th><th class="right">"操作"</th></tr></thead>
                             <tbody>
-                                {move || ctx.users.get().into_iter().map(|u| {
-                                    let id = u.id;
-                                    let u_edit = u.clone();
-                                    view! {
-                                        <tr>
-                                            <td style="font-weight:600;color:var(--text)">{u.username}</td>
-                                            <td><span class="meta-chip">{u.role.as_str()}</span></td>
-                                            <td class="xs">{u.access_roles.into_iter().map(|r| view! { <span class="meta-chip">{r}</span> }).collect_view()}</td>
-                                            <td><span class=if u.disabled { "status-pill disabled" } else { "status-pill success" }>{if u.disabled { "禁用" } else { "正常" }}</span></td>
-                                            <td class="right">
-                                                <div class="row-actions">
-                                                    <button class="btn ghost xs" on:click=move |_| { ctx.editing_user.set(Some(u_edit.clone())); ctx.user_modal_open.set(true); }>"编辑"</button>
-                                                    <button class="btn danger xs" on:click=move |_| {
-                                                        ctx.confirm("删除用户", "确认删除该用户？该操作不可恢复。", "删除", true, move || {
-                                                            let tok = ctx.token.get_untracked();
-                                                            spawn_local(async move {
-                                                                match send_empty("DELETE", &format!("/api/admin/users/{id}"), &tok, None).await {
-                                                                    Ok(()) => { ctx.toast("用户已删除", "ok"); ctx.load_users_and_roles(); }
-                                                                    Err(e) => ctx.toast(e, "err"),
-                                                                }
-                                                            });
-                                                        });
-                                                    }>"删除"</button>
-                                                </div>
-                                            </td>
-                                        </tr>
+                                {move || {
+                                    let list = ctx.users.get();
+                                    if list.is_empty() {
+                                        return view! { <tr><td colspan="5" class="muted" style="text-align:center;padding:24px">"暂无用户"</td></tr> }.into_any();
                                     }
-                                }).collect_view()}
+                                    list.into_iter().map(|u| {
+                                        let id = u.id;
+                                        let u_edit = u.clone();
+                                        view! {
+                                            <tr>
+                                                <td style="font-weight:600;color:var(--text)" class="nowrap">{u.username}</td>
+                                                <td class="nowrap"><span class="meta-chip">{u.role.as_str()}</span></td>
+                                                <td class="xs">{u.access_roles.into_iter().map(|r| view! { <span class="meta-chip" style="margin-right:4px">{r}</span> }).collect_view()}</td>
+                                                <td class="nowrap"><span class=if u.disabled { "status-pill disabled" } else { "status-pill success" }>{if u.disabled { "禁用" } else { "正常" }}</span></td>
+                                                <td class="right nowrap">
+                                                    <div class="row-actions">
+                                                        <button class="btn ghost xs" on:click=move |_| { ctx.editing_user.set(Some(u_edit.clone())); ctx.user_modal_open.set(true); }>"编辑"</button>
+                                                        <button class="btn danger xs" on:click=move |_| {
+                                                            ctx.confirm("删除用户", "确认删除该用户？该操作不可恢复。", "删除", true, move || {
+                                                                let tok = ctx.token.get_untracked();
+                                                                spawn_local(async move {
+                                                                    match send_empty("DELETE", &format!("/api/admin/users/{id}"), &tok, None).await {
+                                                                        Ok(()) => { ctx.toast("用户已删除", "ok"); ctx.load_users_and_roles(); }
+                                                                        Err(e) => ctx.toast(e, "err"),
+                                                                    }
+                                                                });
+                                                            });
+                                                        }>"删除"</button>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        }
+                                    }).collect_view().into_any()
+                                }}
                             </tbody>
                         </table>
                     </div>
@@ -1619,13 +1627,14 @@ fn UsersPage(ctx: AppCtx) -> impl IntoView {
                                             Ok(n) => n.to_string(),
                                             Err(e) => e.to_string(),
                                         };
+                                        let pat = r.job_pattern.clone();
                                         view! {
                                             <tr>
-                                                <td style="font-weight:600;color:var(--text)">{r.name}</td>
-                                                <td class="mono xs">{r.job_pattern}</td>
-                                                <td class="xs">{if perms.is_empty() { "只读".to_string() } else { perms }}</td>
-                                                <td class="mono xs">{hits}</td>
-                                                <td class="right"><button class="btn ghost xs" on:click=move |_| { ctx.editing_role.set(Some(r_edit.clone())); ctx.role_modal_open.set(true); }>"编辑"</button></td>
+                                                <td style="font-weight:600;color:var(--text)" class="nowrap">{r.name}</td>
+                                                <td class="mono xs table-desc" title=pat.clone()>{pat}</td>
+                                                <td class="xs nowrap">{if perms.is_empty() { "只读".to_string() } else { perms }}</td>
+                                                <td class="mono xs nowrap">{hits}</td>
+                                                <td class="right nowrap"><button class="btn ghost xs" on:click=move |_| { ctx.editing_role.set(Some(r_edit.clone())); ctx.role_modal_open.set(true); }>"编辑"</button></td>
                                             </tr>
                                         }
                                     }).collect_view()
@@ -1794,7 +1803,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                     </label>
                     <div class="field">
                         <label>"旧版默认 Webhook URL"</label>
-                        <input type="url" prop:value=move || ctx.wechat_cfg.get().default_webhook on:input=move |ev| ctx.wechat_cfg.update(|c| c.default_webhook = event_target_value(&ev)) />
+                        <input type="url" disabled=move || !ctx.wechat_cfg.get().enabled placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." prop:value=move || ctx.wechat_cfg.get().default_webhook on:input=move |ev| ctx.wechat_cfg.update(|c| c.default_webhook = event_target_value(&ev)) />
                     </div>
                     <div class="field">
                         <label>"控制台公网访问地址"</label>
@@ -1941,7 +1950,9 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                         {move || ctx.ssh_targets.get().into_iter().map(|t| view! { <option value=t.id.to_string()>{format!("{} ({}:{})", t.name, t.host, t.port)}</option> }).collect_view()}
                                     </select>
                                 </div>
-                                <div class="field full"><label>"Maven 参数（可选）"</label><input prop:value=move || ctx.job_draft.get().maven_args on:input=move |ev| ctx.job_draft.update(|d| d.maven_args = event_target_value(&ev)) /></div>
+                                <Show when=move || ctx.job_draft.get().kind == JobKind::Maven || !ctx.job_draft.get().maven_args.is_empty()>
+                                    <div class="field full"><label>"Maven 参数（可选）"</label><input prop:value=move || ctx.job_draft.get().maven_args on:input=move |ev| ctx.job_draft.update(|d| d.maven_args = event_target_value(&ev)) /></div>
+                                </Show>
                                 <div class="field full"><label>"Shell 构建脚本 *"</label><textarea class="code-input" rows="10" required prop:value=move || ctx.job_draft.get().shell_script on:input=move |ev| ctx.job_draft.update(|d| d.shell_script = event_target_value(&ev))></textarea></div>
                             </div>
                         </div>
@@ -2012,6 +2023,7 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
 
 #[component]
 fn ViewsDrawer(ctx: AppCtx) -> impl IntoView {
+    let batch_filter = RwSignal::new(String::new());
     view! {
         <Show when=move || ctx.views_drawer_open.get()>
             <div class="drawer-backdrop">
@@ -2109,22 +2121,32 @@ fn ViewsDrawer(ctx: AppCtx) -> impl IntoView {
                                     });
                                 }>"批量移动"</button>
                             </div>
-                            <div class="batch-jobs-list">
-                                {move || ctx.jobs.get().into_iter().map(|item| {
-                                    let jid = item.job.id;
-                                    view! {
-                                        <label class="batch-job-item">
-                                            <input type="checkbox" class="chk-dark"
-                                                prop:checked=move || ctx.batch_selected.get().contains(&jid)
-                                                on:change=move |ev| ctx.batch_selected.update(|set| {
-                                                    if event_target_checked(&ev) { set.insert(jid); } else { set.remove(&jid); }
-                                                })
-                                            />
-                                            <span class="batch-job-name">{item.job.name}</span>
-                                            <span class="meta-chip">{item.job.view_name}</span>
-                                        </label>
-                                    }
+                            <div class="quick-chips">
+                                {move || unique_views(&ctx.jobs.get()).into_iter().map(|v| {
+                                    let vc = v.clone();
+                                    view! { <button type="button" class="quick-chip" on:click=move |_| ctx.batch_target_view.set(vc.clone())>{v}</button> }
                                 }).collect_view()}
+                            </div>
+                            <input type="text" placeholder="按任务名筛选列表..." prop:value=move || batch_filter.get() on:input=move |ev| batch_filter.set(event_target_value(&ev)) />
+                            <div class="batch-jobs-list">
+                                {move || {
+                                    let q = batch_filter.get().trim().to_ascii_lowercase();
+                                    ctx.jobs.get().into_iter().filter(|item| q.is_empty() || item.job.name.to_ascii_lowercase().contains(&q)).map(|item| {
+                                        let jid = item.job.id;
+                                        view! {
+                                            <label class="batch-job-item">
+                                                <input type="checkbox" class="chk-dark"
+                                                    prop:checked=move || ctx.batch_selected.get().contains(&jid)
+                                                    on:change=move |ev| ctx.batch_selected.update(|set| {
+                                                        if event_target_checked(&ev) { set.insert(jid); } else { set.remove(&jid); }
+                                                    })
+                                                />
+                                                <span class="batch-job-name">{item.job.name}</span>
+                                                <span class="meta-chip">{item.job.view_name}</span>
+                                            </label>
+                                        }
+                                    }).collect_view()
+                                }}
                             </div>
                         </div>
                     </div>
@@ -2296,7 +2318,24 @@ fn LogModal(ctx: AppCtx) -> impl IntoView {
                         <label class="chip-toggle"><input type="checkbox" prop:checked=move || ctx.log_only_errors.get() on:change=move |ev| ctx.log_only_errors.set(event_target_checked(&ev)) /><span>"仅看错误"</span></label>
                         <label class="chip-toggle"><input type="checkbox" prop:checked=move || ctx.log_autoscroll.get() on:change=move |ev| ctx.log_autoscroll.set(event_target_checked(&ev)) /><span>"自动滚动"</span></label>
                         <div class="spacer"></div>
-                        <span class="muted xs mono">{move || format!("{} 行", ctx.log_lines.get().len())}</span>
+                        <span class="muted xs mono">
+                            {move || {
+                                let all = ctx.log_lines.get();
+                                let q = ctx.log_search.get();
+                                let ql = q.trim().to_ascii_lowercase();
+                                let only_err = ctx.log_only_errors.get();
+                                if ql.is_empty() && !only_err {
+                                    format!("{} 行", all.len())
+                                } else {
+                                    let n = all.iter().filter(|l| {
+                                        if !ql.is_empty() && !l.plain.to_ascii_lowercase().contains(&ql) { return false; }
+                                        if only_err && classify_line(&l.plain) != "is-error" { return false; }
+                                        true
+                                    }).count();
+                                    format!("显示 {n} / {} 行", all.len())
+                                }
+                            }}
+                        </span>
                         <button class="btn ghost xs" on:click=move |_| {
                             let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
                             spawn_local(async move {
@@ -2374,8 +2413,8 @@ fn SshModal(ctx: AppCtx) -> impl IntoView {
                         <div class="field"><label>"主机 *"</label><input required prop:value=move || host.get() on:input=move |ev| host.set(event_target_value(&ev)) /></div>
                         <div class="field"><label>"端口"</label><input type="number" prop:value=move || port.get() on:input=move |ev| port.set(event_target_value(&ev)) /></div>
                         <div class="field"><label>"用户名"</label><input prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></div>
-                        <div class="field"><label>"私钥路径"</label><input prop:value=move || key_path.get() on:input=move |ev| key_path.set(event_target_value(&ev)) /></div>
-                        <div class="field full"><label>"远程目录"</label><input prop:value=move || remote_dir.get() on:input=move |ev| remote_dir.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"私钥路径"</label><input placeholder="/root/.ssh/id_rsa" prop:value=move || key_path.get() on:input=move |ev| key_path.set(event_target_value(&ev)) /></div>
+                        <div class="field full"><label>"远程目录"</label><input placeholder="/data/app" prop:value=move || remote_dir.get() on:input=move |ev| remote_dir.set(event_target_value(&ev)) /></div>
                     </div>
                     <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.ssh_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存"</button></div>
                 </form>
@@ -2450,7 +2489,25 @@ fn UserModal(ctx: AppCtx) -> impl IntoView {
                         <div class="field full"><label>{move || if ctx.editing_user.get().is_some() { "重置密码（留空不修改）" } else { "密码 *" }}</label><input type="password" required=move || ctx.editing_user.get().is_none() prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) /></div>
                         <div class="field"><label>"系统角色"</label><select prop:value=move || role.get() on:change=move |ev| role.set(event_target_value(&ev))><option value="user">"普通用户"</option><option value="admin">"管理员"</option></select></div>
                         <div class="field"><label>"状态"</label><label class="switch-row compact"><input type="checkbox" prop:checked=move || enabled.get() on:change=move |ev| enabled.set(event_target_checked(&ev)) /><span>"账号启用"</span></label></div>
-                        <div class="field full"><label>"RBAC 权限组（逗号分隔）"</label><input prop:value=move || access_roles.get() on:input=move |ev| access_roles.set(event_target_value(&ev)) /></div>
+                        <div class="field full">
+                            <label>"RBAC 权限组（逗号分隔，可点击下方角色快速追加）"</label>
+                            <input prop:value=move || access_roles.get() on:input=move |ev| access_roles.set(event_target_value(&ev)) />
+                            <div class="quick-chips">
+                                {move || ctx.roles.get().into_iter().map(|r| {
+                                    let rname = r.name.clone();
+                                    view! {
+                                        <button type="button" class="quick-chip" on:click=move |_| {
+                                            let cur = access_roles.get_untracked();
+                                            let mut items: Vec<String> = cur.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                                            if !items.iter().any(|x| x == &rname) {
+                                                items.push(rname.clone());
+                                                access_roles.set(items.join(", "));
+                                            }
+                                        }>{r.name}</button>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        </div>
                     </div>
                     <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.user_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存"</button></div>
                 </form>

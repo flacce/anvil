@@ -28,8 +28,14 @@ jobs:
       - name: Install Trunk (WASM bundler)
         uses: taiki-e/install-action@trunk
 
-      - name: Cache cargo registry & target
+      - name: Cache cargo registry & target (server)
         uses: Swatinem/rust-cache@v2
+
+      - name: Cache cargo target (frontend)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/ci-frontend
+          shared-key: ci-frontend-wasm
 
       - name: Build pure-Rust Leptos frontend (WASM)
         working-directory: crates/ci-frontend

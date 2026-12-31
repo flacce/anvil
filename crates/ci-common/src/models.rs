@@ -33,7 +33,7 @@ impl UserRole {
 pub struct User {
     pub id: Uuid,
     pub username: String,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub password_hash: String,
     pub role: UserRole,
     /// Named RBAC role patterns matching Jenkins `RoleBasedAuthorizationStrategy` (e.g. `java`, `web`, `xlc`, `全部`).
