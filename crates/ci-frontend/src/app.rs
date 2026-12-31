@@ -24,8 +24,9 @@ use crate::api::{
     send_json_detailed,
 };
 use crate::helpers::{
-    build_status_str, count_pattern_matches, fmt_duration, fmt_rel_time, fmt_uptime,
-    job_effective_status, job_kind_str, status_label, unique_views,
+    LintLevel, SCRIPT_TEMPLATES, build_status_str, count_pattern_matches, diff_job_requests,
+    fmt_duration, fmt_rel_time, fmt_uptime, job_effective_status, job_kind_str, lint_shell_script,
+    short_repo_label, status_label, unique_views,
 };
 use crate::login_fx::{
     AuthState, CadenceMeter, FIELD_H, FIELD_W, cached_wave_path, grain_data_url,
@@ -2503,6 +2504,8 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
 
 #[component]
 fn JobDrawer(ctx: AppCtx) -> impl IntoView {
+    let script_expanded = RwSignal::new(false);
+
     let on_save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         let draft = ctx.job_draft.get_untracked();
@@ -2529,11 +2532,35 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
     view! {
         <Show when=move || ctx.job_drawer_open.get()>
             <div class="drawer-backdrop">
-                <form class="drawer wide" on:submit=on_save>
+                <form class="drawer wide drawer-flow" on:submit=on_save>
                     <div class="drawer-head">
-                        <div>
-                            <strong>{move || if let Some(_) = ctx.job_draft.get().id { format!("编辑任务 · {}", ctx.job_draft.get().name) } else { "新建任务".to_string() }}</strong>
-                            <div class="muted xs">"配置流水线源码、构建脚本与多渠道通知"</div>
+                        <div class="editor-head-info">
+                            <strong>{move || if ctx.job_draft.get().id.is_some() { format!("编辑任务 · {}", ctx.job_draft.get().name) } else { "新建任务".to_string() }}</strong>
+                            <div class="editor-summary-strip mono">
+                                {move || {
+                                    let d = ctx.job_draft.get();
+                                    let repo = short_repo_label(&d.git_url);
+                                    let branch = if d.git_branch.trim().is_empty() { "dev".to_string() } else { d.git_branch.trim().to_string() };
+                                    let ssh = if d.ssh_target_id.trim().is_empty() {
+                                        "本地执行".to_string()
+                                    } else {
+                                        ctx.ssh_targets.get()
+                                            .into_iter()
+                                            .find(|t| t.id.to_string() == d.ssh_target_id)
+                                            .map(|t| t.name)
+                                            .unwrap_or_else(|| "SSH".to_string())
+                                    };
+                                    let ch = d.notify_channel_ids.len();
+                                    let ch_txt = if !d.wx_notify {
+                                        "静默".to_string()
+                                    } else if ch == 0 {
+                                        "默认通知".to_string()
+                                    } else {
+                                        format!("{ch} 渠道")
+                                    };
+                                    format!("{repo}:{branch} → {ssh} ({}) · {ch_txt} · {}s", d.kind.as_str(), d.timeout_secs)
+                                }}
+                            </div>
                         </div>
                         <div class="spacer"></div>
                         <Show when=move || ctx.job_draft.get().id.is_some()>
@@ -2559,14 +2586,13 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                         <button type="button" class="icon-btn" on:click=move |_| ctx.request_close_job_drawer()>"✕"</button>
                     </div>
                     <div class="drawer-body">
-                        <div class="form-section">
+                        <div class="form-section flow-section">
                             <div class="section-title">"基础信息"</div>
                             <div class="form-grid">
-                                <div class="field"><label>"任务名称 *"</label><input required prop:value=move || ctx.job_draft.get().name on:input=move |ev| ctx.job_draft.update(|d| d.name = event_target_value(&ev)) /></div>
+                                <div class="field"><label>"任务名称 *"</label><input required placeholder="如: xiaoli-module-ai" prop:value=move || ctx.job_draft.get().name on:input=move |ev| ctx.job_draft.update(|d| d.name = event_target_value(&ev)) /></div>
                                 <div class="field">
-                                    <label>"所属视图（可多选，逗号分隔）"</label>
-                                    <input placeholder="kunpeng, 常用" prop:value=move || ctx.job_draft.get().view_name on:input=move |ev| ctx.job_draft.update(|d| d.view_name = event_target_value(&ev)) />
-                                    <div class="quick-chips">
+                                    <label>"所属视图（点击胶囊多选或输入新视图）"</label>
+                                    <div class="quick-chips view-chip-row">
                                         {move || {
                                             let cur_raw = ctx.job_draft.get().view_name;
                                             let cur_views = parse_job_views(&cur_raw);
@@ -2583,6 +2609,7 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                             }).collect_view()
                                         }}
                                     </div>
+                                    <input placeholder="逗号分隔视图名，如: kunpeng, 常用" prop:value=move || ctx.job_draft.get().view_name on:input=move |ev| ctx.job_draft.update(|d| d.view_name = event_target_value(&ev)) />
                                 </div>
                                 <div class="field">
                                     <label>"任务类型"</label>
@@ -2593,16 +2620,16 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                     </select>
                                 </div>
                                 <div class="field"><label>"状态"</label><label class="switch-row compact"><input type="checkbox" prop:checked=move || ctx.job_draft.get().enabled on:change=move |ev| ctx.job_draft.update(|d| d.enabled = event_target_checked(&ev)) /><span>"启用该任务"</span></label></div>
-                                <div class="field full"><label>"描述备注"</label><input prop:value=move || ctx.job_draft.get().description on:input=move |ev| ctx.job_draft.update(|d| d.description = event_target_value(&ev)) /></div>
+                                <div class="field full"><label>"描述备注"</label><input placeholder="简短描述流水线用途" prop:value=move || ctx.job_draft.get().description on:input=move |ev| ctx.job_draft.update(|d| d.description = event_target_value(&ev)) /></div>
                             </div>
                         </div>
 
-                        <div class="form-section">
+                        <div class="form-section flow-section">
                             <div class="section-title">"源码与构建"</div>
                             <div class="form-grid">
                                 <div class="field full">
                                     <label>"Git 仓库地址"</label>
-                                    <input prop:value=move || ctx.job_draft.get().git_url on:input=move |ev| ctx.job_draft.update(|d| d.git_url = event_target_value(&ev)) />
+                                    <input placeholder="https://git.example.com/group/repo.git" prop:value=move || ctx.job_draft.get().git_url on:input=move |ev| ctx.job_draft.update(|d| d.git_url = event_target_value(&ev)) />
                                     {move || {
                                         let url = ctx.job_draft.get().git_url;
                                         let Some(host) = extract_git_https_host(&url) else {
@@ -2628,22 +2655,99 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                         }
                                     }}
                                 </div>
-                                <div class="field"><label>"默认分支"</label><input prop:value=move || ctx.job_draft.get().git_branch on:input=move |ev| ctx.job_draft.update(|d| d.git_branch = event_target_value(&ev)) /></div>
+                                <div class="field"><label>"默认分支"</label><input placeholder="dev" prop:value=move || ctx.job_draft.get().git_branch on:input=move |ev| ctx.job_draft.update(|d| d.git_branch = event_target_value(&ev)) /></div>
                                 <div class="field">
                                     <label>"SSH 发布目标"</label>
                                     <select prop:value=move || ctx.job_draft.get().ssh_target_id on:change=move |ev| ctx.job_draft.update(|d| d.ssh_target_id = event_target_value(&ev))>
                                         <option value="">"不发布到远程 SSH"</option>
                                         {move || ctx.ssh_targets.get().into_iter().map(|t| view! { <option value=t.id.to_string()>{format!("{} ({}:{})", t.name, t.host, t.port)}</option> }).collect_view()}
                                     </select>
+                                    {move || {
+                                        let tid = ctx.job_draft.get().ssh_target_id;
+                                        if tid.trim().is_empty() {
+                                            return ().into_any();
+                                        }
+                                        ctx.ssh_targets.get()
+                                            .into_iter()
+                                            .find(|t| t.id.to_string() == tid)
+                                            .map(|t| view! {
+                                                <div class="ssh-target-badge mono">
+                                                    {format!("{}@{}:{}", t.username, t.host, t.port)}
+                                                </div>
+                                            })
+                                            .into_any()
+                                    }}
                                 </div>
                                 <Show when=move || ctx.job_draft.get().kind == JobKind::Maven || !ctx.job_draft.get().maven_args.is_empty()>
-                                    <div class="field full"><label>"Maven 参数（可选）"</label><input prop:value=move || ctx.job_draft.get().maven_args on:input=move |ev| ctx.job_draft.update(|d| d.maven_args = event_target_value(&ev)) /></div>
+                                    <div class="field full"><label>"Maven 参数（可选）"</label><input placeholder="-B -DskipTests clean package" prop:value=move || ctx.job_draft.get().maven_args on:input=move |ev| ctx.job_draft.update(|d| d.maven_args = event_target_value(&ev)) /></div>
                                 </Show>
-                                <div class="field full"><label>"Shell 构建脚本 *"</label><textarea class="code-input" rows="10" required prop:value=move || ctx.job_draft.get().shell_script on:input=move |ev| ctx.job_draft.update(|d| d.shell_script = event_target_value(&ev))></textarea></div>
+                                <div class="field full">
+                                    <div class="script-toolbar">
+                                        <label>"Shell 构建脚本 *"</label>
+                                        <div class="script-templates">
+                                            {SCRIPT_TEMPLATES.iter().map(|(label, tpl)| {
+                                                let tpl_s = tpl.to_string();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="quick-chip"
+                                                        on:click=move |_| {
+                                                            let snippet = tpl_s.clone();
+                                                            ctx.job_draft.update(|d| {
+                                                                if d.shell_script.trim().is_empty() {
+                                                                    d.shell_script = snippet;
+                                                                } else {
+                                                                    if !d.shell_script.ends_with('\n') {
+                                                                        d.shell_script.push('\n');
+                                                                    }
+                                                                    d.shell_script.push('\n');
+                                                                    d.shell_script.push_str(&snippet);
+                                                                }
+                                                            });
+                                                        }
+                                                    >{format!("+ {label}")}</button>
+                                                }
+                                            }).collect_view()}
+                                            <button
+                                                type="button"
+                                                class="quick-chip"
+                                                on:click=move |_| script_expanded.update(|v| *v = !*v)
+                                            >{move || if script_expanded.get() { "收起编辑器" } else { "展开全高" }}</button>
+                                        </div>
+                                    </div>
+                                    <textarea
+                                        class=move || if script_expanded.get() { "code-input script-area expanded" } else { "code-input script-area" }
+                                        rows="6"
+                                        required
+                                        placeholder="set -euo pipefail&#10;..."
+                                        prop:value=move || ctx.job_draft.get().shell_script
+                                        on:input=move |ev| ctx.job_draft.update(|d| d.shell_script = event_target_value(&ev))
+                                    ></textarea>
+                                    <div class="script-lint-row">
+                                        {move || {
+                                            let script = ctx.job_draft.get().shell_script;
+                                            let findings = lint_shell_script(&script);
+                                            if script.trim().is_empty() {
+                                                return ().into_any();
+                                            }
+                                            if findings.is_empty() {
+                                                view! { <span class="lint-badge ok">"✓ 静态检查通过"</span> }.into_any()
+                                            } else {
+                                                findings.into_iter().map(|f| {
+                                                    let cls = match f.level {
+                                                        LintLevel::Danger => "lint-badge danger",
+                                                        LintLevel::Warn => "lint-badge warn",
+                                                    };
+                                                    view! { <span class=cls>{f.msg}</span> }
+                                                }).collect_view().into_any()
+                                            }
+                                        }}
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
-                        <div class="form-section">
+                        <div class="form-section flow-section">
                             <div class="section-title-row">
                                 <span class="section-title">"构建参数"</span>
                                 <button type="button" class="btn ghost xs" on:click=move |_| ctx.job_draft.update(|d| d.params.push(JobParam { name: String::new(), default_value: String::new(), description: String::new() }))>"+ 添加参数"</button>
@@ -2660,7 +2764,7 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                             </div>
                         </div>
 
-                        <div class="form-section">
+                        <div class="form-section flow-section">
                             <div class="section-title">"保留策略与通知"</div>
                             <div class="form-grid three">
                                 <div class="field"><label>"保留天数"</label><input type="number" prop:value=move || ctx.job_draft.get().days_to_keep.to_string() on:input=move |ev| ctx.job_draft.update(|d| d.days_to_keep = event_target_value(&ev).parse().unwrap_or(7)) /></div>
@@ -2693,11 +2797,28 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                         }}
                                     </div>
                                 </div>
-                                <div class="field full"><label>"任务独立企微 Webhook（可选）"</label><input type="url" prop:value=move || ctx.job_draft.get().wx_webhook on:input=move |ev| ctx.job_draft.update(|d| d.wx_webhook = event_target_value(&ev)) /></div>
+                                <div class="field full"><label>"任务独立企微 Webhook（可选）"</label><input type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." prop:value=move || ctx.job_draft.get().wx_webhook on:input=move |ev| ctx.job_draft.update(|d| d.wx_webhook = event_target_value(&ev)) /></div>
                             </div>
                         </div>
                     </div>
                     <div class="drawer-foot">
+                        <div class="diff-preview">
+                            {move || {
+                                let snap = ctx.job_snapshot.get();
+                                let cur = ctx.job_draft.get().to_request();
+                                let changed = diff_job_requests(&snap, &cur);
+                                if changed.is_empty() {
+                                    view! { <span class="diff-pill clean">"未改动"</span> }.into_any()
+                                } else {
+                                    view! {
+                                        <span class="diff-pill dirty">
+                                            {format!("已改 {} 项：{}", changed.len(), changed.join(" · "))}
+                                        </span>
+                                    }.into_any()
+                                }
+                            }}
+                        </div>
+                        <div class="spacer"></div>
                         <button type="button" class="btn ghost" on:click=move |_| ctx.request_close_job_drawer()>"取消"</button>
                         <button type="submit" class="btn primary">"保存任务"</button>
                     </div>
