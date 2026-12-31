@@ -1259,7 +1259,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                     <td><span class=format!("status-pill {st}")>{pill}</span></td>
                                                     <td>
                                                         <div style="font-weight:600;color:var(--text)">{item.job.name.clone()}</div>
-                                                        {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc}</div> })}
+                                                        {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
                                                     </td>
                                                     <td>
                                                         <span
@@ -1274,8 +1274,8 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                     <td class="right">
                                                         <div class="row-actions">
                                                             <button class="btn primary xs" disabled=!item.job.enabled on:click=move |_| ctx.open_trigger(j1.clone())>"构建"</button>
-                                                            {log_target.map(|bid| view! {
-                                                                <button class="btn ghost xs" on:click=move |_| ctx.open_log(bid, Some(j1.id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
+                                                            {let j_log_id = item.job.id; log_target.map(|bid| view! {
+                                                                <button class="btn ghost xs" on:click=move |_| ctx.open_log(bid, Some(j_log_id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
                                                             })}
                                                             <button class="btn ghost xs" on:click=move |_| ctx.open_history(j2.clone())>"历史"</button>
                                                             {admin.then(|| view! { <button class="btn ghost xs" on:click=move |_| ctx.open_job_drawer(Some(j3.clone()))>"编辑"</button> })}
@@ -1321,7 +1321,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                         <div class="job-card-head">
                                             <div class="job-title-wrap">
                                                 <div class="job-title" title=item.job.name.clone()>{item.job.name.clone()}</div>
-                                                <div class="job-desc" title=desc.clone()>{desc}</div>
+                                                <div class="job-desc" title=desc.clone()>{desc.clone()}</div>
                                             </div>
                                             <span class=format!("status-pill {st}")>{pill}</span>
                                         </div>
