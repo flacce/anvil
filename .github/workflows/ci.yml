@@ -16,10 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust nightly
+      - name: Install Rust nightly with musl target
         uses: dtolnay/rust-toolchain@nightly
         with:
+          targets: x86_64-unknown-linux-musl
           components: clippy
+
+      - name: Install musl build tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -27,11 +31,11 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --release --bin anvil
+      - name: Build static release binary (musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin anvil
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: anvil-linux-x86_64
-          path: target/release/anvil
+          path: target/x86_64-unknown-linux-musl/release/anvil
