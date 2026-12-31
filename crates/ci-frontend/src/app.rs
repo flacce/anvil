@@ -1452,11 +1452,17 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                     view! {
                         <div class="panel">
                             <div class="table-wrap">
-                                <table class="data-table">
+                                <table class="data-table jobs-table">
                                     <thead>
                                         <tr>
-                                            <th>"状态"</th><th>"任务名称"</th><th>"视图"</th><th>"类型"</th>
-                                            <th>"分支"</th><th>"最近构建"</th><th>"耗时"</th><th class="right">"操作"</th>
+                                            <th class="col-status">"状态"</th>
+                                            <th class="col-name">"任务名称"</th>
+                                            <th class="col-view">"视图"</th>
+                                            <th class="col-kind">"类型"</th>
+                                            <th class="col-branch">"分支"</th>
+                                            <th class="col-last">"最近构建"</th>
+                                            <th class="col-dur num">"耗时"</th>
+                                            <th class="col-ops right">"操作"</th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -1479,44 +1485,75 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                             let log_st = st.to_string();
                                             let desc = item.job.description.trim_start_matches('#').trim().to_string();
                                             let vname = item.job.view_name.clone();
-                                            let last_info = item.last_build.as_ref().map(|b| format!("{} · {}", b.triggered_by, fmt_rel_time(&b.created_at.to_rfc3339()))).unwrap_or_else(|| "—".to_string());
-                                            let last_dur = item.last_build.as_ref().map(|b| fmt_duration(b.duration_ms)).unwrap_or_else(|| "—".to_string());
+                                            let last_time = item.last_build.as_ref().map(|b| fmt_rel_time(&b.created_at.to_rfc3339()));
+                                            let last_by = item.last_build.as_ref().map(|b| b.triggered_by.clone());
+                                            let last_dur = item.last_build.as_ref().map(|b| fmt_duration(b.duration_ms));
+                                            let row_cls = if item.job.enabled { "" } else { "is-disabled" };
+                                            let has_git = item.job.git_url.is_some();
+                                            let branch_name = item.job.git_branch.clone();
+                                            let https_repo = item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h)));
                                             view! {
-                                                <tr>
-                                                    <td><span class=format!("status-pill {st}")>{pill}</span></td>
-                                                    <td>
-                                                        <div style="font-weight:600;color:var(--text)">{item.job.name.clone()}</div>
+                                                <tr class=row_cls>
+                                                    <td class="col-status"><span class=format!("status-pill {st}")>{pill}</span></td>
+                                                    <td class="col-name">
+                                                        <div class="job-name-title" title=item.job.name.clone()>{item.job.name.clone()}</div>
                                                         {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
                                                     </td>
-                                                    <td>
+                                                    <td class="col-view">
                                                         <span
-                                                            class=if admin { "meta-chip editable" } else { "meta-chip" }
+                                                            class=if admin { "meta-chip view-chip editable" } else { "meta-chip view-chip" }
                                                             on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
                                                         >{vname}</span>
                                                     </td>
-                                                    <td><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
-                                                    <td class="mono xs">
-                                                        <div>{item.job.git_branch.clone()}</div>
-                                                        {item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h))).map(|(url, host)| {
+                                                    <td class="col-kind"><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
+                                                    <td class="col-branch">
+                                                        {if has_git {
                                                             view! {
-                                                                {move || {
-                                                                    let ga = ctx.git_auth.get();
-                                                                    let matched = git_auth_matches_host(&ga.host, ga.has_token, &url);
-                                                                    if matched {
-                                                                        let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
-                                                                        let tip = format!("已匹配 HTTPS 凭据：{host} · 账号：{acct}");
-                                                                        view! { <span class="meta-chip cred-ok" title=tip>{format!("凭据: {acct}")}</span> }.into_any()
-                                                                    } else {
-                                                                        let tip = format!("该 HTTPS 仓库 ({host}) 尚未匹配到 Git 凭据");
-                                                                        view! { <span class="meta-chip cred-warn" title=tip>"缺少凭据"</span> }.into_any()
-                                                                    }
-                                                                }}
-                                                            }
-                                                        })}
+                                                                <div class="branch-cell">
+                                                                    <span class="branch-pill" title=branch_name.clone()>
+                                                                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                                                            <circle cx="4" cy="3.5" r="1.5"/>
+                                                                            <circle cx="4" cy="12.5" r="1.5"/>
+                                                                            <circle cx="12" cy="5.5" r="1.5"/>
+                                                                            <path d="M4 5v6M12 7c0 2.5-2 3.5-8 3.5"/>
+                                                                        </svg>
+                                                                        <span class="mono">{branch_name}</span>
+                                                                    </span>
+                                                                    {https_repo.map(|(url, host)| view! {
+                                                                        {move || {
+                                                                            let ga = ctx.git_auth.get();
+                                                                            if git_auth_matches_host(&ga.host, ga.has_token, &url) {
+                                                                                ().into_any()
+                                                                            } else {
+                                                                                let tip = format!("该 HTTPS 仓库 ({host}) 尚未匹配到 Git 凭据");
+                                                                                view! { <span class="meta-chip cred-warn" title=tip>"缺凭据"</span> }.into_any()
+                                                                            }
+                                                                        }}
+                                                                    })}
+                                                                </div>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! { <span class="muted xs">"—"</span> }.into_any()
+                                                        }}
                                                     </td>
-                                                    <td class="xs muted nowrap">{last_info}</td>
-                                                    <td class="mono xs nowrap">{last_dur}</td>
-                                                    <td class="right">
+                                                    <td class="col-last">
+                                                        {match (last_time, last_by) {
+                                                            (Some(t), Some(by)) => view! {
+                                                                <div class="last-build-cell">
+                                                                    <span class="last-build-time">{t}</span>
+                                                                    <span class="last-build-by">{by}</span>
+                                                                </div>
+                                                            }.into_any(),
+                                                            _ => view! { <span class="muted xs">"—"</span> }.into_any(),
+                                                        }}
+                                                    </td>
+                                                    <td class="col-dur num">
+                                                        {match last_dur {
+                                                            Some(d) => view! { <span class="dur-val">{d}</span> }.into_any(),
+                                                            None => view! { <span class="muted xs">"—"</span> }.into_any(),
+                                                        }}
+                                                    </td>
+                                                    <td class="col-ops right">
                                                         <div class="row-actions">
                                                             {let j1_id = item.job.id; view! {
                                                             <button
@@ -1587,14 +1624,11 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                 view! {
                                                     {move || {
                                                         let ga = ctx.git_auth.get();
-                                                        let matched = git_auth_matches_host(&ga.host, ga.has_token, &url);
-                                                        if matched {
-                                                            let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
-                                                            let tip = format!("已匹配 HTTPS 凭据：{host} · 账号：{acct}");
-                                                            view! { <span class="meta-chip cred-ok" title=tip>{format!("凭据: {acct}")}</span> }.into_any()
+                                                        if git_auth_matches_host(&ga.host, ga.has_token, &url) {
+                                                            ().into_any()
                                                         } else {
                                                             let tip = format!("该 HTTPS 仓库 ({host}) 尚未匹配到 Git 凭据");
-                                                            view! { <span class="meta-chip cred-warn" title=tip>"缺少凭据"</span> }.into_any()
+                                                            view! { <span class="meta-chip cred-warn" title=tip>"缺凭据"</span> }.into_any()
                                                         }
                                                     }}
                                                 }
