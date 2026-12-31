@@ -77,7 +77,7 @@ pub fn parse_freestyle_config(name: &str, xml: &str) -> UpsertJobRequest {
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| "dev".to_string());
 
-    let description = extract_tag(xml, "description").unwrap_or_default();
+    let description = extract_project_description(xml).unwrap_or_default();
     let disabled = extract_tag(xml, "disabled")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -147,9 +147,29 @@ fn infer_view_name(name: &str) -> String {
 }
 
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    let pattern = format!(r"(?s)<{tag}[^>]*>(.*?)</{tag}>");
+    let pattern = format!(r"(?s)<{tag}(?:\s+[^>/]*)?>(.*?)</{tag}>");
     let re = Regex::new(&pattern).ok()?;
     let raw = re.captures(xml)?.get(1)?.as_str();
+    let decoded = unescape_xml(raw.trim());
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Extracts only the top-level `<project><description>...</description>` value,
+/// ignoring self-closing `<description/>` and nested parameter descriptions.
+fn extract_project_description(xml: &str) -> Option<String> {
+    let header_end = ["<keepDependencies", "<properties", "<scm", "<builders"]
+        .iter()
+        .filter_map(|marker| xml.find(marker))
+        .min()
+        .unwrap_or(xml.len());
+    let header = &xml[..header_end];
+    let pattern = r"(?s)<description(?:\s+[^>/]*)?>(.*?)</description>";
+    let re = Regex::new(pattern).ok()?;
+    let raw = re.captures(header)?.get(1)?.as_str();
     let decoded = unescape_xml(raw.trim());
     if decoded.is_empty() {
         None
@@ -242,5 +262,29 @@ mod tests {
         assert!(req.shell_script.contains("cp -p \"$WORKSPACE/app.jar\""));
         assert_eq!(req.params.len(), 1);
         assert_eq!(req.params[0].name, "WX_NOTIFY");
+    }
+
+    #[test]
+    fn ignores_self_closing_project_description_and_nested_param_description() {
+        let xml = r#"
+        <?xml version='1.1' encoding='UTF-8'?>
+        <project>
+          <description/>
+          <keepDependencies>false</keepDependencies>
+          <properties>
+            <hudson.model.ParametersDefinitionProperty>
+              <parameterDefinitions>
+                <hudson.model.BooleanParameterDefinition>
+                  <name>WX_NOTIFY</name>
+                  <description>WeChat notification toggle</description>
+                </hudson.model.BooleanParameterDefinition>
+              </parameterDefinitions>
+            </hudson.model.ParametersDefinitionProperty>
+          </properties>
+        </project>
+        "#;
+
+        let req = parse_freestyle_config("sample-web-app", xml);
+        assert_eq!(req.description, "");
     }
 }

@@ -478,6 +478,7 @@ kbd {
 .data-table tbody tr:hover { background: rgba(56, 189, 248, 0.045); }
 .data-table tbody tr.clickable { cursor: pointer; }
 .data-table tbody tr:last-child td { border-bottom: none; }
+.table-desc { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-actions { display: inline-flex; gap: 5px; align-items: center; }
 
 /* Buttons & Inputs */

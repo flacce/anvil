@@ -383,7 +383,7 @@
                     <td><span class="status-pill ${st}">${esc(pillText)}</span></td>
                     <td>
                       <div style="font-weight:600;color:var(--text)">${esc(job.name)}</div>
-                      ${job.description ? `<div class="muted xs">${esc(job.description)}</div>` : ''}
+                      ${job.description ? `<div class="muted xs table-desc" title="${esc(job.description)}">${esc(job.description)}</div>` : ''}
                     </td>
                     <td><span class="meta-chip">${esc(job.view_name)}</span></td>
                     <td><span class="meta-chip kind-${esc(job.kind)}">${esc(job.kind)}</span></td>
