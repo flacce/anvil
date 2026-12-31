@@ -71,6 +71,8 @@ code {
   --py: 0;
   --gx: 50%;
   --gy: 35%;
+  --focus: 0;
+  --wave-amp: 0.42;
   min-height: 100vh;
   display: grid;
   place-items: center;
@@ -79,30 +81,46 @@ code {
   overflow: hidden;
   background: var(--bg);
 }
-.auth-field-canvas {
+.auth-field-layer {
   position: absolute;
-  inset: -48px;
-  width: calc(100% + 96px);
-  height: calc(100% + 96px);
-  object-fit: cover;
-  filter: blur(28px) saturate(1.25);
-  opacity: 0.78;
+  inset: -12%;
   pointer-events: none;
-  transform: translate3d(calc(var(--px) * -14px), calc(var(--py) * -10px), 0) scale(1.06);
-  transition: transform 0.25s ease-out;
+  opacity: calc(0.76 + var(--focus) * 0.16);
+  transform: translate3d(calc(var(--px) * -14px), calc(var(--py) * -10px), 0);
+  transition: opacity 0.45s ease;
   will-change: transform;
+}
+.auth-field-layer.is-rejected { opacity: 0.92; }
+.auth-field-layer.is-ok { opacity: 0.96; }
+.auth-field-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  filter: blur(20px) saturate(1.2);
+  transform: scale(1.08);
+  animation: auth-field-drift 18s ease-in-out infinite alternate;
+  will-change: transform;
+}
+@keyframes auth-field-drift {
+  0% { transform: scale(1.08) translate3d(-1.6%, -1.2%, 0); }
+  50% { transform: scale(1.13) translate3d(1.4%, 1.0%, 0); }
+  100% { transform: scale(1.09) translate3d(-0.6%, 1.5%, 0); }
 }
 .auth-glow {
   position: absolute;
-  width: 560px;
-  height: 560px;
+  width: 520px;
+  height: 520px;
   border-radius: 50%;
   background: radial-gradient(circle, rgba(56, 189, 248, 0.2), rgba(45, 212, 191, 0.08) 45%, transparent 72%);
-  filter: blur(34px);
+  filter: blur(30px);
   pointer-events: none;
-  transform: translate3d(calc(var(--px) * 26px), calc(var(--py) * 18px), 0);
-  transition: transform 0.22s ease-out;
+  transform: translate3d(calc(var(--px) * 24px), calc(var(--py) * 16px), 0);
   will-change: transform;
+}
+.auth-shell:not(:hover) .auth-field-layer,
+.auth-shell:not(:hover) .auth-glow,
+.auth-shell:not(:hover) .auth-card {
+  transition: transform 0.5s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease, box-shadow 0.25s ease;
 }
 .auth-grain {
   position: absolute;
@@ -110,20 +128,19 @@ code {
   pointer-events: none;
   background-image: var(--grain-url);
   background-repeat: repeat;
-  background-size: 64px 64px;
-  opacity: 0.55;
-  mix-blend-mode: overlay;
+  background-size: 48px 48px;
+  opacity: 0.52;
 }
 .auth-card {
   position: relative;
   width: 100%;
   max-width: 396px;
-  background: rgba(14, 21, 36, 0.76);
+  background: rgba(14, 21, 36, 0.78);
   border: 1px solid rgba(148, 163, 184, 0.24);
   border-radius: 18px;
   padding: 30px;
-  backdrop-filter: blur(22px) saturate(1.2);
-  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   box-shadow: 0 26px 70px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   display: flex;
   flex-direction: column;
@@ -131,10 +148,10 @@ code {
   overflow: hidden;
   transform:
     perspective(920px)
-    rotateY(calc(var(--px) * 4.2deg))
-    rotateX(calc(var(--py) * -3.6deg))
-    translate3d(calc(var(--px) * 4px), calc(var(--py) * 3px), 0);
-  transition: transform 0.22s ease-out, border-color 0.25s ease, box-shadow 0.25s ease;
+    rotateY(calc(var(--px) * 3.6deg))
+    rotateX(calc(var(--py) * -3.0deg))
+    translate3d(calc(var(--px) * 3px), calc(var(--py) * 2px), 0);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
   will-change: transform;
 }
 .auth-card-sheen {
@@ -142,12 +159,12 @@ code {
   inset: 0;
   pointer-events: none;
   background: radial-gradient(
-    360px circle at var(--gx) var(--gy),
+    340px circle at var(--gx) var(--gy),
     rgba(56, 189, 248, 0.14),
     rgba(45, 212, 191, 0.05) 38%,
     transparent 68%
   );
-  opacity: 0.9;
+  opacity: 0.88;
 }
 .auth-card > *:not(.auth-card-sheen) {
   position: relative;
@@ -199,55 +216,67 @@ code {
 }
 
 .auth-wave-wrap {
+  position: relative;
   margin-top: 6px;
   height: 30px;
   border-radius: 8px;
   background: rgba(7, 11, 20, 0.55);
   border: 1px solid rgba(148, 163, 184, 0.12);
-  padding: 2px 6px;
   overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
 }
-.auth-wave {
+.auth-wave-baseline-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: rgba(148, 163, 184, 0.16);
+}
+.auth-wave-scale {
   width: 100%;
   height: 100%;
-  display: block;
+  transform: scaleY(var(--wave-amp));
+  transform-origin: center;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.auth-wave-baseline {
-  stroke: rgba(148, 163, 184, 0.18);
-  stroke-width: 1;
-  fill: none;
+.auth-wave {
+  width: 200%;
+  height: 100%;
+  display: block;
+  animation: auth-wave-drift 4.2s linear infinite;
+  will-change: transform;
+}
+.auth-wave.verifying { animation-duration: 1.8s; }
+.auth-wave.rejected { animation-duration: 2.3s; }
+.auth-wave.ok { animation-duration: 6.5s; }
+@keyframes auth-wave-drift {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-50%, 0, 0); }
 }
 .auth-wave-path {
   fill: none;
-  stroke-width: 1.9;
+  stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
-  transition: stroke 0.25s ease, filter 0.25s ease;
+  transition: stroke 0.25s ease;
 }
-.auth-wave.idle .auth-wave-path {
-  stroke: var(--accent);
-  filter: drop-shadow(0 0 4px rgba(56, 189, 248, 0.45));
-}
-.auth-wave.verifying .auth-wave-path {
-  stroke: var(--accent-2);
-  filter: drop-shadow(0 0 6px rgba(45, 212, 191, 0.6));
-}
-.auth-wave.rejected .auth-wave-path {
-  stroke: var(--err);
-  filter: drop-shadow(0 0 6px rgba(244, 63, 94, 0.6));
-}
-.auth-wave.ok .auth-wave-path {
-  stroke: var(--ok);
-  filter: drop-shadow(0 0 6px rgba(16, 185, 129, 0.6));
-}
+.auth-wave.idle .auth-wave-path { stroke: var(--accent); }
+.auth-wave.verifying .auth-wave-path { stroke: var(--accent-2); }
+.auth-wave.rejected .auth-wave-path { stroke: var(--err); }
+.auth-wave.ok .auth-wave-path { stroke: var(--ok); }
 .auth-submit {
   transition: transform 0.16s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .auth-field-layer,
   .auth-field-canvas,
   .auth-glow,
-  .auth-card {
+  .auth-card,
+  .auth-wave,
+  .auth-wave-scale {
     transform: none !important;
     transition: none !important;
     animation: none !important;

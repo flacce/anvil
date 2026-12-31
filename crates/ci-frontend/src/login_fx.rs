@@ -1,7 +1,7 @@
-//! Deterministic, low-overhead visual effects for the Anvil login view.
+//! Deterministic, zero-timer visual effects for the Anvil login view.
 //!
-//! Keeps deterministic math in Rust and delegates per-frame compositing to the
-//! browser pipeline (CSS blur, CSS variables, transforms, and SVG paths).
+//! Computes static deterministic assets and lightweight metrics in Rust while
+//! delegating all continuous motion to GPU-composited CSS animations/transforms.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use wasm_bindgen::{Clamped, JsCast};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
-pub const FIELD_W: u32 = 64;
-pub const FIELD_H: u32 = 36;
+pub const FIELD_W: u32 = 48;
+pub const FIELD_H: u32 = 27;
 const GRAIN_SIZE: u32 = 24;
 
 /// Single state machine driving button copy, card motion, waveform tint, and field energy.
@@ -58,6 +58,15 @@ impl AuthState {
         }
     }
 
+    pub fn field_class(self) -> &'static str {
+        match self {
+            Self::Idle => "auth-field-layer",
+            Self::Verifying => "auth-field-layer is-verifying",
+            Self::Rejected { .. } => "auth-field-layer is-rejected",
+            Self::Ok => "auth-field-layer is-ok",
+        }
+    }
+
     pub fn is_busy(self) -> bool {
         matches!(self, Self::Verifying | Self::Ok)
     }
@@ -73,41 +82,11 @@ impl AuthState {
     }
 }
 
-/// Damped pointer parallax state written directly to CSS variables (no VDOM updates).
-#[derive(Clone, Copy, Debug)]
-pub struct ParallaxState {
-    pub cur_x: f64,
-    pub cur_y: f64,
-}
-
-impl Default for ParallaxState {
-    fn default() -> Self {
-        Self {
-            cur_x: 0.0,
-            cur_y: 0.0,
-        }
-    }
-}
-
-impl ParallaxState {
-    /// Clamps target coordinates to [-1, 1] and applies simple exponential damping.
-    pub fn step(&mut self, target_x: f64, target_y: f64, alpha: f64) -> (f64, f64) {
-        let tx = target_x.clamp(-1.0, 1.0);
-        let ty = target_y.clamp(-1.0, 1.0);
-        let a = alpha.clamp(0.0, 1.0);
-        self.cur_x += (tx - self.cur_x) * a;
-        self.cur_y += (ty - self.cur_y) * a;
-        (self.cur_x, self.cur_y)
-    }
-}
-
-/// Sliding-window keystroke interval meter used purely as a visual metaphor.
+/// Sliding-window keystroke interval meter driving CSS transform variables only.
 #[derive(Clone, Debug)]
 pub struct CadenceMeter {
     last_ts_ms: Option<f64>,
     intervals: VecDeque<f64>,
-    phase: f64,
-    energy: f64,
 }
 
 impl Default for CadenceMeter {
@@ -115,14 +94,13 @@ impl Default for CadenceMeter {
         Self {
             last_ts_ms: None,
             intervals: VecDeque::with_capacity(16),
-            phase: 0.0,
-            energy: 0.14,
         }
     }
 }
 
 impl CadenceMeter {
-    pub fn record_keydown(&mut self, now_ms: f64) {
+    /// Returns normalized visual amplitude in [0.35, 1.45] for CSS `scaleY`.
+    pub fn record_keydown(&mut self, now_ms: f64) -> f64 {
         if let Some(prev) = self.last_ts_ms {
             let dt = (now_ms - prev).clamp(18.0, 1200.0);
             if self.intervals.len() >= 16 {
@@ -131,29 +109,12 @@ impl CadenceMeter {
             self.intervals.push_back(dt);
         }
         self.last_ts_ms = Some(now_ms);
-        self.phase += 0.58;
-        self.energy = self.compute_energy();
+        self.amplitude()
     }
 
-    pub fn decay(&mut self, state: AuthState) {
-        self.phase += match state {
-            AuthState::Verifying => 0.42,
-            AuthState::Rejected { .. } => 0.30,
-            AuthState::Ok => 0.22,
-            AuthState::Idle => 0.16,
-        };
-        let target = match state {
-            AuthState::Verifying => 0.62,
-            AuthState::Rejected { .. } => 0.85,
-            AuthState::Ok => 0.35,
-            AuthState::Idle => 0.14,
-        };
-        self.energy += (target - self.energy) * 0.12;
-    }
-
-    fn compute_energy(&self) -> f64 {
+    fn amplitude(&self) -> f64 {
         if self.intervals.is_empty() {
-            return 0.26;
+            return 0.72;
         }
         let n = self.intervals.len() as f64;
         let mean = self.intervals.iter().sum::<f64>() / n;
@@ -167,60 +128,38 @@ impl CadenceMeter {
             .sum::<f64>()
             / n;
         let std_dev = var.sqrt();
-        // Fast typing and rhythmic variance both raise visual amplitude gently.
-        let tempo = (1.0 - (mean - 90.0) / 520.0).clamp(0.12, 1.0);
+        let tempo = (1.0 - (mean - 90.0) / 520.0).clamp(0.15, 1.0);
         let jitter = (std_dev / 260.0).clamp(0.0, 0.55);
-        (0.20 + tempo * 0.52 + jitter * 0.35).clamp(0.16, 1.0)
-    }
-
-    /// Generates a smooth SVG path inside viewBox="0 0 320 34".
-    pub fn svg_path(&self, state: AuthState) -> String {
-        let width = 320.0_f64;
-        let mid_y = 17.0_f64;
-        let steps = 40_usize;
-        let amp = match state {
-            AuthState::Idle => 2.2 + self.energy * 9.5,
-            AuthState::Verifying => 7.5 + self.energy * 4.5,
-            AuthState::Rejected { .. } => 11.5,
-            AuthState::Ok => 4.2,
-        };
-        let freq = match state {
-            AuthState::Verifying => 0.28,
-            AuthState::Rejected { .. } => 0.38,
-            AuthState::Ok => 0.14,
-            AuthState::Idle => 0.18 + self.energy * 0.11,
-        };
-
-        let mut path = String::with_capacity(512);
-        for i in 0..=steps {
-            let t = i as f64 / steps as f64;
-            let x = t * width;
-            // Taper ends cleanly into the card hairline.
-            let env = (t * std::f64::consts::PI).sin().powf(1.35);
-            let s1 = (t * 28.0 * freq + self.phase).sin();
-            let s2 = (t * 53.0 * freq - self.phase * 1.35).cos() * 0.36;
-            let y = mid_y + (s1 + s2) * amp * env;
-            if i == 0 {
-                path.push_str(&format!("M{x:.1} {y:.1}"));
-            } else {
-                path.push_str(&format!(" L{x:.1} {y:.1}"));
-            }
-        }
-        path
+        (0.42 + tempo * 0.68 + jitter * 0.35).clamp(0.35, 1.45)
     }
 }
 
-/// Renders a deterministic 64x36 value-noise atmosphere field onto a tiny canvas.
-/// CSS blur/saturate scales it to the viewport on the compositor thread.
-pub fn render_ambient_field(
-    canvas: &HtmlCanvasElement,
-    t: f64,
-    focus_boost: f64,
-    disturb: f64,
-    state: AuthState,
-    px: f64,
-    py: f64,
-) {
+/// Generates a seamless repeating SVG waveform path across viewBox="0 0 640 34".
+/// Exactly 2 full periods so CSS `translateX(-50%)` loops invisibly at 60/120Hz.
+pub fn seamless_wave_path() -> String {
+    let total_w = 640.0_f64;
+    let period = 320.0_f64;
+    let mid_y = 17.0_f64;
+    let steps = 96_usize;
+    let tau = std::f64::consts::TAU;
+
+    let mut path = String::with_capacity(1200);
+    for i in 0..=steps {
+        let x = (i as f64 / steps as f64) * total_w;
+        let theta = (x / period) * tau;
+        let y = mid_y + (theta * 2.0).sin() * 7.4 + (theta * 3.0 + 0.8).sin() * 3.2;
+        if i == 0 {
+            path.push_str(&format!("M{x:.1} {y:.1}"));
+        } else {
+            path.push_str(&format!(" L{x:.1} {y:.1}"));
+        }
+    }
+    path
+}
+
+/// Renders a single deterministic 48x27 atmosphere texture onto the canvas.
+/// Called only on mount and state transitions — never in a timer loop.
+pub fn render_ambient_field(canvas: &HtmlCanvasElement, state: AuthState) {
     let Some(ctx) = canvas
         .get_context("2d")
         .ok()
@@ -234,53 +173,51 @@ pub fn render_ambient_field(
     let h = FIELD_H as usize;
     let mut buf = vec![0u8; w * h * 4];
 
-    let err_mix = if matches!(state, AuthState::Rejected { .. }) {
-        (0.55 + disturb * 0.45).clamp(0.0, 1.0)
-    } else {
-        disturb.clamp(0.0, 1.0) * 0.55
-    };
-    let ok_mix = if matches!(state, AuthState::Ok) {
-        1.0
+    let is_err = matches!(state, AuthState::Rejected { .. });
+    let is_ok = matches!(state, AuthState::Ok);
+    let seed = if is_err {
+        3.1
+    } else if is_ok {
+        1.7
     } else {
         0.0
     };
-    let energy = 1.0 + focus_boost.clamp(0.0, 1.0) * 0.35;
 
     for y in 0..h {
         let ny = y as f64 / h as f64;
         for x in 0..w {
             let nx = x as f64 / w as f64;
+            let n1 = fbm(nx * 2.8 + seed, ny * 2.2 - seed * 0.4);
+            let n2 = fbm(nx * 1.9 + n1 * 0.9 + 4.3, ny * 1.8 - n1 * 0.7);
+            let dx = nx - 0.52;
+            let dy = ny - 0.48;
+            let radial = (1.0 - (dx * dx + dy * dy) * 1.75).clamp(0.0, 1.0);
 
-            // Gentle domain warping with pointer offset.
-            let wx = nx * 2.8 + px * 0.28 + t * 0.14;
-            let wy = ny * 2.1 + py * 0.22 - t * 0.09;
-            let n1 = fbm(wx, wy);
-            let n2 = fbm(wx * 1.45 - t * 0.18 + n1 * 0.85, wy * 1.35 + t * 0.11);
+            let (mut r, mut g, mut b) = if is_err {
+                (
+                    38.0 + n1 * 126.0 + radial * 54.0,
+                    10.0 + n2 * 24.0 + radial * 14.0,
+                    28.0 + n1 * 48.0 + n2 * 36.0,
+                )
+            } else if is_ok {
+                (
+                    8.0 + n1 * 14.0,
+                    36.0 + n1 * 96.0 + radial * 48.0,
+                    28.0 + n2 * 76.0 + radial * 30.0,
+                )
+            } else {
+                (
+                    8.0 + n1 * 20.0 + radial * 22.0,
+                    14.0 + n1 * 62.0 + n2 * 56.0 + radial * 30.0,
+                    26.0 + n1 * 94.0 + n2 * 74.0 + radial * 38.0,
+                )
+            };
 
-            // Soft vignette + spotlight tied to focus and cursor.
-            let dx = nx - (0.52 + px * 0.12);
-            let dy = ny - (0.48 + py * 0.10);
-            let radial = (1.0 - (dx * dx + dy * dy) * 1.9).clamp(0.0, 1.0);
-
-            // Base palette: deep slate -> cyan (#38bdf8) & teal (#2dd4bf)
-            let mut r = 7.0 + n1 * 18.0 + radial * (20.0 * energy);
-            let mut g = 12.0 + n1 * 56.0 + n2 * 52.0 * energy + radial * 26.0;
-            let mut b = 22.0 + n1 * 88.0 + n2 * 70.0 * energy + radial * 34.0;
-
-            // Subtle rose perturbation when rejected.
-            if err_mix > 0.001 {
-                let ripple = ((nx * 9.0 - t * 3.8).sin() * 0.5 + 0.5) * radial;
-                r += err_mix * (95.0 + ripple * 55.0);
-                g *= 1.0 - err_mix * 0.38;
-                b *= 1.0 - err_mix * 0.22;
-            }
-
-            // Emerald bloom on success.
-            if ok_mix > 0.001 {
-                r *= 0.65;
-                g += ok_mix * (64.0 + radial * 38.0);
-                b += ok_mix * (24.0 + n2 * 18.0);
-            }
+            // Slight vignette edge darkening keeps the card focal point crisp.
+            let vig = 0.72 + radial * 0.28;
+            r *= vig;
+            g *= vig;
+            b *= vig;
 
             let idx = (y * w + x) * 4;
             buf[idx] = r.clamp(0.0, 255.0) as u8;
@@ -324,8 +261,7 @@ fn fbm(x: f64, y: f64) -> f64 {
     value_noise(x, y) * 0.65 + value_noise(x * 2.03 + 11.7, y * 2.07 - 5.3) * 0.35
 }
 
-/// Returns a cached deterministic ~5KB grayscale PNG grain texture as a CSS `url(...)` value.
-/// Generated once at startup to eliminate dark-mode gradient banding over backdrop-filter layers.
+/// Returns a cached deterministic ~1.6KB grayscale PNG grain texture as a CSS `url(...)`.
 pub fn grain_data_url() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
     URL.get_or_init(|| {
@@ -335,7 +271,6 @@ pub fn grain_data_url() -> &'static str {
 }
 
 fn build_grain_png(size: u32) -> Vec<u8> {
-    // 4x4 Bayer matrix normalized to [0..15] for subtle ordered dithering.
     const BAYER4: [[u8; 4]; 4] = [
         [0, 8, 2, 10],
         [12, 4, 14, 6],
@@ -343,16 +278,15 @@ fn build_grain_png(size: u32) -> Vec<u8> {
         [15, 7, 13, 5],
     ];
 
-    // Raw RGBA scanlines with filter byte 0 per row.
-    let stride = 1 + (size as usize) * 2; // Grayscale + Alpha (color type 4)
+    let stride = 1 + (size as usize) * 2;
     let mut raw = Vec::with_capacity(stride * size as usize);
     for y in 0..size {
-        raw.push(0); // filter: None
+        raw.push(0);
         for x in 0..size {
             let b = BAYER4[(y & 3) as usize][(x & 3) as usize] as f64 / 15.0;
             let h = hash2(x as i32 + 19, y as i32 + 73);
-            let lum = (92.0 + (b * 0.45 + h * 0.55) * 140.0).clamp(0.0, 255.0) as u8;
-            let alpha = (9.0 + h * 15.0).clamp(0.0, 255.0) as u8;
+            let lum = (110.0 + (b * 0.45 + h * 0.55) * 120.0).clamp(0.0, 255.0) as u8;
+            let alpha = (6.0 + h * 11.0).clamp(0.0, 255.0) as u8;
             raw.push(lum);
             raw.push(alpha);
         }
@@ -361,16 +295,16 @@ fn build_grain_png(size: u32) -> Vec<u8> {
     let zdata = zlib_stored(&raw);
 
     let mut png = Vec::with_capacity(zdata.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&size.to_be_bytes());
     ihdr[4..8].copy_from_slice(&size.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 4; // color type: grayscale + alpha
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
+    ihdr[8] = 8;
+    ihdr[9] = 4;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
     write_chunk(&mut png, b"IHDR", &ihdr);
     write_chunk(&mut png, b"IDAT", &zdata);
     write_chunk(&mut png, b"IEND", &[]);
@@ -394,8 +328,8 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
-    out.push(0x78); // CMF: deflate, 32K window
-    out.push(0x01); // FLG: no preset dict, fastest
+    out.push(0x78);
+    out.push(0x01);
     let mut remaining = data;
     while !remaining.is_empty() {
         let take = remaining.len().min(65_535);
