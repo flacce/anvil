@@ -619,7 +619,7 @@ pub async fn verify_ssh_credentials(
     legacy_key_path: Option<&str>,
 ) -> AppResult<String> {
     let peer = verify_ssh_tcp(host, port).await?;
-    let tmp_dir = std::env::temp_dir().join(format!("anvil-ssh-{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("anvil-ssh-{}", uuid::Uuid::new_v4()));
     let _ = fs::create_dir_all(&tmp_dir).await;
 
     let mut cmd = Command::new("ssh");
