@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ci_common::{
     AuthResponse, BatchViewRequest, Build, BuildStatus, ChangePasswordRequest, CreateUserRequest,
-    GitAuthStatus, HealthResponse, ImportJenkinsRequest, ImportJenkinsResponse, Job, JobKind,
-    JobParam, JobSummary, LogEvent, LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole,
-    RenameViewRequest, SshTarget, TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest,
-    UpdateUserRequest, UpsertJobRequest, UpsertNotifyChannelRequest, UpsertSshTargetRequest, User,
-    UserRole, WeChatConfig,
+    GitAuthStatus, GitAuthVerifyRequest, GitAuthVerifyResponse, HealthResponse,
+    ImportJenkinsRequest, ImportJenkinsResponse, Job, JobKind, JobParam, JobSummary, LogEvent,
+    LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshTarget,
+    TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest,
+    UpsertJobRequest, UpsertNotifyChannelRequest, UpsertSshTargetRequest, User, UserRole,
+    WeChatConfig, extract_git_https_host, git_auth_matches_host, normalize_git_host,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -292,8 +293,9 @@ impl AppCtx {
             wechat_cfg: RwSignal::new(WeChatConfig::default()),
             git_auth: RwSignal::new(GitAuthStatus {
                 host: String::new(),
-                username: "oauth2".to_string(),
+                username: String::new(),
                 has_token: false,
+                matched_jobs: 0,
             }),
             armed_build_job: RwSignal::new(None),
             job_drawer_open: RwSignal::new(false),
@@ -417,6 +419,9 @@ impl AppCtx {
             }
             if let Ok(jobs) = get_json::<Vec<JobSummary>>("/api/jobs", &tok).await {
                 self.jobs.set(jobs);
+            }
+            if let Ok(ga) = get_json::<GitAuthStatus>("/api/git-auth/summary", &tok).await {
+                self.git_auth.set(ga);
             }
         });
     }
@@ -1563,7 +1568,25 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                         >{vname}</span>
                                                     </td>
                                                     <td><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
-                                                    <td class="mono xs">{item.job.git_branch.clone()}</td>
+                                                    <td class="mono xs">
+                                                        <div>{item.job.git_branch.clone()}</div>
+                                                        {item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h))).map(|(url, host)| {
+                                                            view! {
+                                                                {move || {
+                                                                    let ga = ctx.git_auth.get();
+                                                                    let matched = git_auth_matches_host(&ga.host, ga.has_token, &url);
+                                                                    if matched {
+                                                                        let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
+                                                                        let tip = format!("已匹配 HTTPS 凭据：{host} · 账号：{acct}");
+                                                                        view! { <span class="meta-chip cred-ok" title=tip>{format!("凭据: {acct}")}</span> }.into_any()
+                                                                    } else {
+                                                                        let tip = format!("该 HTTPS 仓库 ({host}) 尚未匹配到 Git 凭据");
+                                                                        view! { <span class="meta-chip cred-warn" title=tip>"缺少凭据"</span> }.into_any()
+                                                                    }
+                                                                }}
+                                                            }
+                                                        })}
+                                                    </td>
                                                     <td class="xs muted nowrap">{last_info}</td>
                                                     <td class="mono xs nowrap">{last_dur}</td>
                                                     <td class="right">
@@ -1633,6 +1656,22 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                 on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
                                             >{item.job.view_name.clone()}</span>
                                             {item.job.git_url.as_ref().map(|_| view! { <span class="meta-chip">{item.job.git_branch.clone()}</span> })}
+                                            {item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h))).map(|(url, host)| {
+                                                view! {
+                                                    {move || {
+                                                        let ga = ctx.git_auth.get();
+                                                        let matched = git_auth_matches_host(&ga.host, ga.has_token, &url);
+                                                        if matched {
+                                                            let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
+                                                            let tip = format!("已匹配 HTTPS 凭据：{host} · 账号：{acct}");
+                                                            view! { <span class="meta-chip cred-ok" title=tip>{format!("凭据: {acct}")}</span> }.into_any()
+                                                        } else {
+                                                            let tip = format!("该 HTTPS 仓库 ({host}) 尚未匹配到 Git 凭据");
+                                                            view! { <span class="meta-chip cred-warn" title=tip>"缺少凭据"</span> }.into_any()
+                                                        }
+                                                    }}
+                                                }
+                                            })}
                                             {(!item.job.params.is_empty()).then(|| view! { <span class="meta-chip">{format!("参数 {}", item.job.params.len())}</span> })}
                                             {item.job.ssh_target_id.map(|_| view! { <span class="meta-chip">"SSH"</span> })}
                                         </div>
@@ -1888,7 +1927,56 @@ fn UsersPage(ctx: AppCtx) -> impl IntoView {
 fn SettingsPage(ctx: AppCtx) -> impl IntoView {
     let import_path = RwSignal::new("/data/jenkins".to_string());
     let import_overwrite = RwSignal::new(false);
+    let init_ga = ctx.git_auth.get_untracked();
+    let git_host_input = RwSignal::new(init_ga.host);
+    let git_user_input = RwSignal::new(init_ga.username);
     let git_token_input = RwSignal::new(String::new());
+    let git_verify_busy = RwSignal::new(false);
+    let git_verify_result = RwSignal::new(Option::<GitAuthVerifyResponse>::None);
+
+    // Sync local inputs once when server returns initial git auth status and inputs are untouched.
+    let git_inputs_dirty = RwSignal::new(false);
+    Effect::new(move |_| {
+        let ga = ctx.git_auth.get();
+        if !git_inputs_dirty.get_untracked() {
+            git_host_input.set(ga.host);
+            git_user_input.set(ga.username);
+        }
+    });
+
+    let run_verify = move |host: String, username: String, token: String| {
+        let tok = ctx.token.get_untracked();
+        git_verify_busy.set(true);
+        let req = GitAuthVerifyRequest {
+            host,
+            username,
+            token,
+            test_repo_url: String::new(),
+        };
+        spawn_local(async move {
+            match send_json::<_, GitAuthVerifyResponse>("POST", "/api/admin/git-auth/verify", &tok, &req).await {
+                Ok(res) => {
+                    if res.ok {
+                        ctx.toast(res.message.clone(), "ok");
+                    } else {
+                        ctx.toast(res.message.clone(), "err");
+                    }
+                    git_verify_result.set(Some(res));
+                }
+                Err(e) => {
+                    ctx.toast(format!("校验请求失败：{e}"), "err");
+                    git_verify_result.set(Some(GitAuthVerifyResponse {
+                        ok: false,
+                        method: "error".to_string(),
+                        host: String::new(),
+                        account: None,
+                        message: e,
+                    }));
+                }
+            }
+            git_verify_busy.set(false);
+        });
+    };
 
     view! {
         <section class="page">
@@ -1900,20 +1988,32 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
 
             <form class="panel form-pad" style="margin-bottom:14px" on:submit=move |ev: leptos::ev::SubmitEvent| {
                 ev.prevent_default();
-                let ga = ctx.git_auth.get_untracked();
+                let raw_host = git_host_input.get_untracked();
+                let norm_host = normalize_git_host(&raw_host);
+                let user = git_user_input.get_untracked().trim().to_string();
+                let token_val = git_token_input.get_untracked();
                 let req = UpdateGitAuthRequest {
-                    host: ga.host,
-                    username: ga.username,
-                    token: git_token_input.get_untracked(),
+                    host: norm_host.clone(),
+                    username: user.clone(),
+                    token: token_val.clone(),
                     clear_token: false,
                 };
                 let tok = ctx.token.get_untracked();
                 spawn_local(async move {
                     match send_json::<_, GitAuthStatus>("PUT", "/api/admin/git-auth", &tok, &req).await {
                         Ok(status) => {
+                            let h = status.host.clone();
+                            let u = status.username.clone();
+                            let has_tok = status.has_token;
+                            git_host_input.set(h.clone());
+                            git_user_input.set(u.clone());
+                            git_inputs_dirty.set(false);
                             ctx.git_auth.set(status);
                             git_token_input.set(String::new());
-                            ctx.toast("Git 凭据已保存（令牌已加密隔离，不写入日志）", "ok");
+                            ctx.toast("Git 凭据已保存，正在校验连通性…", "ok");
+                            if has_tok {
+                                run_verify(h, u, String::new());
+                            }
                         }
                         Err(e) => ctx.toast(e, "err"),
                     }
@@ -1926,42 +2026,113 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                         {move || if ctx.git_auth.get().has_token { "已配置令牌" } else { "未配置令牌" }}
                     </span>
                 </div>
+
+                {move || {
+                    let ga = ctx.git_auth.get();
+                    let total_https = ctx.jobs.get().iter().filter(|j| j.job.git_url.as_deref().and_then(extract_git_https_host).is_some()).count();
+                    let display_host = if ga.host.trim().is_empty() {
+                        "所有 HTTPS 仓库".to_string()
+                    } else {
+                        ga.host.clone()
+                    };
+                    let display_user = if ga.username.trim().is_empty() {
+                        "oauth2 (默认)".to_string()
+                    } else {
+                        ga.username.clone()
+                    };
+                    view! {
+                        <div class="cred-summary">
+                            <div class="cred-item">
+                                <span class="cred-label">"登录网站"</span>
+                                <span class="cred-val mono">{display_host}</span>
+                            </div>
+                            <div class="cred-item">
+                                <span class="cred-label">"登录账号"</span>
+                                <span class="cred-val mono">{display_user}</span>
+                            </div>
+                            <div class="cred-item">
+                                <span class="cred-label">"应用范围"</span>
+                                <span class=if ga.has_token && ga.matched_jobs > 0 { "cred-val ok" } else { "cred-val" }>
+                                    {format!("{} / {} 个 HTTPS 构建流", ga.matched_jobs, total_https)}
+                                </span>
+                            </div>
+                        </div>
+                    }
+                }}
+
                 <div class="form-grid three">
                     <div class="field">
-                        <label>"GitLab 主机（可选，留空适用所有 HTTPS）"</label>
-                        <input placeholder="gitlab.example.com" prop:value=move || ctx.git_auth.get().host on:input=move |ev| ctx.git_auth.update(|g| g.host = event_target_value(&ev)) />
+                        <label>"GitLab 网站 / 主机（自动提取域名，留空适用全部）"</label>
+                        <input placeholder="gitlab.example.com" prop:value=move || git_host_input.get() on:input=move |ev| { git_inputs_dirty.set(true); git_host_input.set(event_target_value(&ev)); } />
                     </div>
                     <div class="field">
-                        <label>"用户名（GitLab PAT 推荐填 oauth2）"</label>
-                        <input placeholder="oauth2" prop:value=move || ctx.git_auth.get().username on:input=move |ev| ctx.git_auth.update(|g| g.username = event_target_value(&ev)) />
+                        <label>"账号 / 用户名（PAT 推荐 oauth2）"</label>
+                        <input placeholder="oauth2 或 GitLab 账号" prop:value=move || git_user_input.get() on:input=move |ev| { git_inputs_dirty.set(true); git_user_input.set(event_target_value(&ev)); } />
                     </div>
                     <div class="field">
                         <label>"Access Token / 密码（留空保持原值）"</label>
                         <input type="password" placeholder="glpat-... 或密码" prop:value=move || git_token_input.get() on:input=move |ev| git_token_input.set(event_target_value(&ev)) />
                     </div>
                 </div>
+
+                {move || git_verify_result.get().map(|res| {
+                    let cls = if res.ok { "cred-verify ok" } else { "cred-verify err" };
+                    let badge = if res.ok { "校验通过" } else { "校验失败" };
+                    let method_txt = match res.method.as_str() {
+                        "gitlab-api" => "GitLab API",
+                        "git-ls-remote" => "git ls-remote",
+                        _ => "检测",
+                    };
+                    let acct = res.account.unwrap_or_default();
+                    view! {
+                        <div class=cls>
+                            <span class="cred-verify-badge">{badge}</span>
+                            <span class="mono xs">{format!("[{method_txt}]")}</span>
+                            {(!res.host.is_empty()).then(|| view! { <span class="mono xs">{res.host}</span> })}
+                            {(!acct.is_empty()).then(|| view! { <span class="mono xs">{format!("账号: {acct}")}</span> })}
+                            <span>{res.message}</span>
+                        </div>
+                    }
+                })}
+
                 <div class="form-actions">
                     <Show when=move || ctx.git_auth.get().has_token>
                         <button type="button" class="btn danger sm" on:click=move |_| {
                             ctx.confirm("清空 Git 令牌", "确认清空已保存的 GitLab 访问令牌？", "清空", true, move || {
-                                let ga = ctx.git_auth.get_untracked();
                                 let req = UpdateGitAuthRequest {
-                                    host: ga.host,
-                                    username: ga.username,
+                                    host: normalize_git_host(&git_host_input.get_untracked()),
+                                    username: git_user_input.get_untracked().trim().to_string(),
                                     token: String::new(),
                                     clear_token: true,
                                 };
                                 let tok = ctx.token.get_untracked();
                                 spawn_local(async move {
                                     match send_json::<_, GitAuthStatus>("PUT", "/api/admin/git-auth", &tok, &req).await {
-                                        Ok(status) => { ctx.git_auth.set(status); ctx.toast("已清空 Git 令牌", "ok"); }
+                                        Ok(status) => {
+                                            git_inputs_dirty.set(false);
+                                            git_verify_result.set(None);
+                                            ctx.git_auth.set(status);
+                                            ctx.toast("已清空 Git 令牌", "ok");
+                                        }
                                         Err(e) => ctx.toast(e, "err"),
                                     }
                                 });
                             });
                         }>"清空令牌"</button>
                     </Show>
-                    <button type="submit" class="btn primary sm">"保存 Git 凭据"</button>
+                    <button
+                        type="button"
+                        class="btn ghost sm"
+                        disabled=move || git_verify_busy.get()
+                        on:click=move |_| {
+                            run_verify(
+                                git_host_input.get_untracked(),
+                                git_user_input.get_untracked(),
+                                git_token_input.get_untracked(),
+                            );
+                        }
+                    >{move || if git_verify_busy.get() { "校验中…" } else { "校验连通性" }}</button>
+                    <button type="submit" class="btn primary sm" disabled=move || git_verify_busy.get()>"保存并校验"</button>
                 </div>
             </form>
             <div class="panel" style="margin-bottom:14px">
@@ -2177,7 +2348,31 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                         <div class="form-section">
                             <div class="section-title">"源码与构建"</div>
                             <div class="form-grid">
-                                <div class="field full"><label>"Git 仓库地址"</label><input prop:value=move || ctx.job_draft.get().git_url on:input=move |ev| ctx.job_draft.update(|d| d.git_url = event_target_value(&ev)) /></div>
+                                <div class="field full">
+                                    <label>"Git 仓库地址"</label>
+                                    <input prop:value=move || ctx.job_draft.get().git_url on:input=move |ev| ctx.job_draft.update(|d| d.git_url = event_target_value(&ev)) />
+                                    {move || {
+                                        let url = ctx.job_draft.get().git_url;
+                                        let Some(host) = extract_git_https_host(&url) else {
+                                            return ().into_any();
+                                        };
+                                        let ga = ctx.git_auth.get();
+                                        if git_auth_matches_host(&ga.host, ga.has_token, &url) {
+                                            let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
+                                            view! {
+                                                <div class="cred-hint ok">
+                                                    {format!("将使用凭据：{} · 账号 {}（已配置）", host, acct)}
+                                                </div>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <div class="cred-hint warn">
+                                                    {format!("当前仓库 ({}) 尚未匹配到 HTTPS 凭据，请前往「系统管理 → 通知与导入」配置", host)}
+                                                </div>
+                                            }.into_any()
+                                        }
+                                    }}
+                                </div>
                                 <div class="field"><label>"默认分支"</label><input prop:value=move || ctx.job_draft.get().git_branch on:input=move |ev| ctx.job_draft.update(|d| d.git_branch = event_target_value(&ev)) /></div>
                                 <div class="field">
                                     <label>"SSH 发布目标"</label>

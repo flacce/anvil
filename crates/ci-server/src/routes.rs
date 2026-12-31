@@ -11,10 +11,12 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use ci_common::{
     APP_NAME, APP_VERSION, AppError, AuthResponse, BatchViewRequest, ChangePasswordRequest,
-    CreateUserRequest, GitAuthStatus, GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest,
+    CreateUserRequest, GitAuthStatus, GitAuthVerifyRequest, GitAuthVerifyResponse,
+    GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest,
     JobSummary, LogEvent, LoginRequest, RbacRole, RenameViewRequest, TriggerBuildRequest,
     TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest, UpsertJobRequest,
     UpsertNotifyChannelRequest, UpsertSshTargetRequest, WeChatConfig,
+    extract_git_https_host, git_auth_matches_host, normalize_git_host,
 };
 use ci_runner::{import_jenkins_home, send_test_notification};
 use ci_storage::{hash_password, verify_password};
@@ -51,7 +53,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/ssh-targets", get(list_ssh_targets).post(create_ssh_target))
         .route("/admin/ssh-targets/{id}", delete(delete_ssh_target))
         .route("/admin/wechat", get(get_wechat).put(set_wechat))
+        .route("/git-auth/summary", get(get_git_auth_summary))
         .route("/admin/git-auth", get(get_git_auth).put(set_git_auth))
+        .route("/admin/git-auth/verify", post(verify_git_auth))
         .route("/admin/notify-channels", get(list_notify_channels).post(create_notify_channel))
         .route("/admin/notify-channels/{id}", put(update_notify_channel).delete(delete_notify_channel))
         .route("/admin/notify-channels/{id}/test", post(test_notify_channel))
@@ -604,17 +608,41 @@ async fn set_wechat(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn build_git_auth_status(state: &AppState) -> AppResult<GitAuthStatus> {
+    let cfg = state.storage.get_git_auth_config().await?;
+    let host = normalize_git_host(&cfg.host);
+    let has_token = !cfg.token.trim().is_empty();
+    let jobs = state.storage.list_jobs().await?;
+    let matched_jobs = jobs
+        .iter()
+        .filter(|j| {
+            j.git_url
+                .as_deref()
+                .map(|url| git_auth_matches_host(&host, has_token, url))
+                .unwrap_or(false)
+        })
+        .count();
+    Ok(GitAuthStatus {
+        host,
+        username: cfg.username.trim().to_string(),
+        has_token,
+        matched_jobs,
+    })
+}
+
+async fn get_git_auth_summary(
+    State(state): State<AppState>,
+    AuthUser(_claims): AuthUser,
+) -> ApiResult<Json<GitAuthStatus>> {
+    Ok(Json(build_git_auth_status(&state).await?))
+}
+
 async fn get_git_auth(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
 ) -> ApiResult<Json<GitAuthStatus>> {
     require_admin(&claims)?;
-    let cfg = state.storage.get_git_auth_config().await?;
-    Ok(Json(GitAuthStatus {
-        host: cfg.host,
-        username: cfg.username,
-        has_token: !cfg.token.trim().is_empty(),
-    }))
+    Ok(Json(build_git_auth_status(&state).await?))
 }
 
 async fn set_git_auth(
@@ -624,7 +652,7 @@ async fn set_git_auth(
 ) -> ApiResult<Json<GitAuthStatus>> {
     require_admin(&claims)?;
     let mut cfg = state.storage.get_git_auth_config().await?;
-    cfg.host = req.host.trim().to_string();
+    cfg.host = normalize_git_host(&req.host);
     cfg.username = req.username.trim().to_string();
     if req.clear_token {
         cfg.token.clear();
@@ -632,11 +660,178 @@ async fn set_git_auth(
         cfg.token = req.token.trim().to_string();
     }
     state.storage.set_git_auth_config(&cfg).await?;
-    Ok(Json(GitAuthStatus {
-        host: cfg.host,
-        username: cfg.username,
-        has_token: !cfg.token.trim().is_empty(),
-    }))
+    Ok(Json(build_git_auth_status(&state).await?))
+}
+
+async fn verify_git_auth(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<GitAuthVerifyRequest>,
+) -> ApiResult<Json<GitAuthVerifyResponse>> {
+    require_admin(&claims)?;
+    let stored = state.storage.get_git_auth_config().await?;
+    let host_input = if req.host.trim().is_empty() {
+        stored.host.as_str()
+    } else {
+        req.host.as_str()
+    };
+    let host = normalize_git_host(host_input);
+    let username = if req.username.trim().is_empty() {
+        stored.username.trim().to_string()
+    } else {
+        req.username.trim().to_string()
+    };
+    let token = if req.token.trim().is_empty() {
+        stored.token.trim().to_string()
+    } else {
+        req.token.trim().to_string()
+    };
+
+    if token.is_empty() {
+        return Ok(Json(GitAuthVerifyResponse {
+            ok: false,
+            method: "none".to_string(),
+            host,
+            account: None,
+            message: "未提供 Access Token 或密码，请先填写后再校验".to_string(),
+        }));
+    }
+
+    // 1. Try GitLab REST API (/api/v4/user) when host is specified.
+    if !host.is_empty() {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            let url = format!("https://{host}/api/v4/user");
+            if let Ok(resp) = client.get(&url).header("PRIVATE-TOKEN", &token).send().await {
+                if resp.status().is_success() {
+                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                    let uname = body.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let account = if !uname.is_empty() && !name.is_empty() {
+                        Some(format!("{name} (@{uname})"))
+                    } else if !uname.is_empty() {
+                        Some(uname.to_string())
+                    } else {
+                        Some(username.clone()).filter(|s| !s.is_empty())
+                    };
+                    return Ok(Json(GitAuthVerifyResponse {
+                        ok: true,
+                        method: "gitlab-api".to_string(),
+                        host,
+                        account,
+                        message: "GitLab API 校验通过（Personal Access Token 可用）".to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to `git ls-remote --heads` against the given or matching HTTPS repository.
+    let jobs = state.storage.list_jobs().await?;
+    let test_url = if !req.test_repo_url.trim().is_empty() {
+        Some(req.test_repo_url.trim().to_string())
+    } else {
+        jobs.iter()
+            .filter_map(|j| j.git_url.as_ref())
+            .find(|u| git_auth_matches_host(&host, true, u))
+            .cloned()
+    };
+
+    let Some(repo_url) = test_url else {
+        return Ok(Json(GitAuthVerifyResponse {
+            ok: false,
+            method: "none".to_string(),
+            host: host.clone(),
+            account: None,
+            message: format!(
+                "未能找到匹配 {} 的 HTTPS 构建流用于 git ls-remote 校验（且 GitLab API 未通过）",
+                if host.is_empty() { "任意域名" } else { &host }
+            ),
+        }));
+    };
+
+    let effective_host = if host.is_empty() {
+        extract_git_https_host(&repo_url).unwrap_or_default()
+    } else {
+        host.clone()
+    };
+    let effective_user = if username.is_empty() {
+        "oauth2".to_string()
+    } else {
+        username.clone()
+    };
+
+    #[cfg(unix)]
+    let askpass_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("anvil-verify-askpass-{}.sh", Uuid::new_v4()));
+        let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$ANVIL_GIT_USER\" ;;\n  *) printf '%s\\n' \"$ANVIL_GIT_PASS\" ;;\nesac\n";
+        if std::fs::write(&path, script).is_ok() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            Some(path)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let askpass_path: Option<std::path::PathBuf> = None;
+
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["ls-remote", "--heads", &repo_url])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("ANVIL_GIT_USER", &effective_user)
+        .env("ANVIL_GIT_PASS", &token);
+    if let Some(ref p) = askpass_path {
+        cmd.env("GIT_ASKPASS", p);
+    }
+
+    let res = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+    if let Some(p) = askpass_path {
+        let _ = std::fs::remove_file(p);
+    }
+
+    match res {
+        Ok(Ok(out)) if out.status.success() => {
+            let count = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            Ok(Json(GitAuthVerifyResponse {
+                ok: true,
+                method: "git-ls-remote".to_string(),
+                host: effective_host,
+                account: Some(effective_user),
+                message: format!("Git 拉取校验通过（检测到 {count} 个远程分支）"),
+            }))
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = stderr.lines().next().unwrap_or("认证失败或仓库不可达");
+            Ok(Json(GitAuthVerifyResponse {
+                ok: false,
+                method: "git-ls-remote".to_string(),
+                host: effective_host,
+                account: Some(effective_user),
+                message: format!("校验失败：{detail}"),
+            }))
+        }
+        Ok(Err(e)) => Ok(Json(GitAuthVerifyResponse {
+            ok: false,
+            method: "git-ls-remote".to_string(),
+            host: effective_host,
+            account: Some(effective_user),
+            message: format!("无法执行 git 校验：{e}"),
+        })),
+        Err(_) => Ok(Json(GitAuthVerifyResponse {
+            ok: false,
+            method: "git-ls-remote".to_string(),
+            host: effective_host,
+            account: Some(effective_user),
+            message: "校验超时（15s），请检查网络或 GitLab 地址".to_string(),
+        })),
+    }
 }
 
 async fn list_notify_channels(

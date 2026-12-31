@@ -164,11 +164,16 @@ pub struct BatchViewRequest {
     pub view_name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitAuthStatus {
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub has_token: bool,
+    #[serde(default)]
+    pub matched_jobs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +187,32 @@ pub struct UpdateGitAuthRequest {
     pub token: String,
     #[serde(default)]
     pub clear_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitAuthVerifyRequest {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub username: String,
+    /// Leave empty to verify using the currently stored token.
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub test_repo_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitAuthVerifyResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub message: String,
 }
 
 fn default_notify_kind() -> NotifyChannelKind {

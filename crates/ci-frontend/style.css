@@ -1042,6 +1042,92 @@ mark.hl { background: rgba(245, 158, 11, 0.35); color: #fef08a; border-radius: 2
   gap: 6px;
 }
 
+/* Git Credential Status & Hints */
+.meta-chip.cred-ok {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+}
+.meta-chip.cred-warn {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.1);
+}
+.cred-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(7, 11, 20, 0.52);
+  border: 1px solid var(--border);
+}
+.cred-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.cred-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.cred-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cred-val.ok { color: #34d399; }
+.cred-verify {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+}
+.cred-verify.ok {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #a7f3d0;
+}
+.cred-verify.err {
+  background: rgba(244, 63, 94, 0.1);
+  border-color: rgba(244, 63, 94, 0.35);
+  color: #fecdd3;
+}
+.cred-verify-badge {
+  font-weight: 600;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.cred-hint {
+  margin-top: 5px;
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+}
+.cred-hint.ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+.cred-hint.warn {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.08);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
 /* Empty state & Toast */
 .empty-state {
   grid-column: 1 / -1;
@@ -1081,6 +1167,7 @@ mark.hl { background: rgba(245, 158, 11, 0.35); color: #fef08a; border-radius: 2
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-col { grid-template-columns: 1fr; }
   .form-grid.three { grid-template-columns: 1fr; }
+  .cred-summary { grid-template-columns: 1fr; }
 }
 @media (max-width: 780px) {
   .mobile-only { display: grid; }

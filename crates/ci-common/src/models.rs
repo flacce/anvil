@@ -252,6 +252,58 @@ pub struct GitAuthConfig {
     pub token: String,
 }
 
+/// Normalize a user-supplied Git host or URL into a lowercase host[:port] value.
+pub fn normalize_git_host(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| s.strip_prefix("HTTP://"))
+    {
+        s = rest;
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host;
+    }
+    if let Some((host, _)) = s.split_once('?') {
+        s = host;
+    }
+    if let Some((host, _)) = s.split_once('#') {
+        s = host;
+    }
+    if let Some((_, host)) = s.rsplit_once('@') {
+        s = host;
+    }
+    s.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Extract host[:port] from an HTTPS repository URL.
+pub fn extract_git_https_host(repo_url: &str) -> Option<String> {
+    let s = repo_url.trim();
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("https://") {
+        return None;
+    }
+    let host = normalize_git_host(s);
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Return whether the configured Git credential matches the given repository URL.
+pub fn git_auth_matches_host(auth_host: &str, has_token: bool, repo_url: &str) -> bool {
+    if !has_token {
+        return false;
+    }
+    let Some(repo_host) = extract_git_https_host(repo_url) else {
+        return false;
+    };
+    let filter = normalize_git_host(auth_host);
+    if filter.is_empty() {
+        return true;
+    }
+    repo_host == filter || repo_host.starts_with(&format!("{filter}:"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeChatConfig {
     pub enabled: bool,

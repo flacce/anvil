@@ -393,17 +393,7 @@ async fn write_log(
 }
 
 fn git_auth_matches(auth: &GitAuthConfig, repo_url: &str) -> bool {
-    if auth.token.trim().is_empty() || !repo_url.starts_with("https://") {
-        return false;
-    }
-    let filter = auth.host.trim();
-    if filter.is_empty() {
-        return true;
-    }
-    let without_scheme = repo_url.trim_start_matches("https://");
-    let host = without_scheme.split('/').next().unwrap_or("");
-    let host_only = host.split('@').next_back().unwrap_or(host);
-    host_only.eq_ignore_ascii_case(filter) || host_only.starts_with(&format!("{filter}:"))
+    ci_common::git_auth_matches_host(&auth.host, !auth.token.trim().is_empty(), repo_url)
 }
 
 async fn sync_git_repo(
