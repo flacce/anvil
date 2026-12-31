@@ -1631,7 +1631,7 @@ fn UsersPage(ctx: AppCtx) -> impl IntoView {
                                         view! {
                                             <tr>
                                                 <td style="font-weight:600;color:var(--text)" class="nowrap">{r.name}</td>
-                                                <td class="mono xs table-desc" title=pat.clone()>{pat}</td>
+                                                <td class="mono xs table-desc" title=pat.clone()>{pat.clone()}</td>
                                                 <td class="xs nowrap">{if perms.is_empty() { "只读".to_string() } else { perms }}</td>
                                                 <td class="mono xs nowrap">{hits}</td>
                                                 <td class="right nowrap"><button class="btn ghost xs" on:click=move |_| { ctx.editing_role.set(Some(r_edit.clone())); ctx.role_modal_open.set(true); }>"编辑"</button></td>
