@@ -10,7 +10,7 @@ Lightweight, single-binary CI/CD server built in Nightly Rust (`edition = "2024"
 | `ci-storage` | Async SQLite WAL storage (`sqlx`), Argon2id password hashing, HS256 JWT (`jsonwebtoken`), default RBAC roles (`admin`, `全部`, `backend`, `frontend`, `ops`), and CRUD repositories. |
 | `ci-realtime` | `DashMap`-backed `BuildHub` with bounded ring-buffer log replay, broadcast fan-out, and per-build cancellation (`oneshot`). |
 | `ci-runner` | Bounded-concurrency (`max_executors = 4`) local build runner, Git sync, optional Maven step, ANSI-preserving Shell step, SSH connectivity check, build discarder (`days_to_keep`/`num_to_keep`), WeChat Work Markdown notifier (`WX_NOTIFY` / `WX_WEBHOOK`), and Jenkins Freestyle `config.xml` importer. |
-| `ci-webui` | Compile-time embedded dark-mode WebUI (`index.html`, `style.css`, `app.js`) pre-compressed with Brotli/Gzip, SHA-256 `ETag`, `304 Not Modified`, and SPA fallback. |
+| `ci-webui` | Compile-time embedded dark-mode Cockpit WebUI (`index.html`, `style.css`, `app.js`) pre-compressed with Brotli/Gzip, SHA-256 `ETag`, `304 Not Modified`, and SPA fallback — includes KPI strip, grid/table views, slide-over job editor drawer, parameterized build trigger, build history, immersive ANSI-colored live log terminal (search/error filter/autoscroll/copy/download/fullscreen), global activity feed, SSH targets, users & RBAC regex preview, WeChat Work settings, Jenkins importer, and password change. |
 | `ci-server` | Single-binary CLI (`anvil`) wiring Axum `0.8`, per-IP auth rate limiter (`20 req / 60s`), JWT + RBAC middleware, GitLab webhook receiver (`POST /api/webhooks/gitlab`), SSE + WebSocket live logs, and graceful shutdown. |
 
 ## CLI Usage
