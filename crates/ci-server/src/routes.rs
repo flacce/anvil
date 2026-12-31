@@ -608,7 +608,7 @@ async fn set_wechat(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn build_git_auth_status(state: &AppState) -> AppResult<GitAuthStatus> {
+async fn build_git_auth_status(state: &AppState) -> ApiResult<GitAuthStatus> {
     let cfg = state.storage.get_git_auth_config().await?;
     let host = normalize_git_host(&cfg.host);
     let has_token = !cfg.token.trim().is_empty();
