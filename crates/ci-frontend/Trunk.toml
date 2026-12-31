@@ -1,0 +1,7 @@
+[build]
+target = "index.html"
+dist = "../ci-webui/dist"
+public_url = "/"
+
+[watch]
+ignore = ["../ci-webui/dist"]
