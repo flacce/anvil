@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::models::{Build, JobKind, JobParam, UserRole};
+use crate::models::{Build, JobKind, JobParam, NotifyChannelKind, UserRole};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginRequest {
@@ -70,6 +70,8 @@ pub struct UpsertJobRequest {
     #[serde(default = "default_true")]
     pub wx_notify: bool,
     pub wx_webhook: Option<String>,
+    #[serde(default)]
+    pub notify_channel_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -136,6 +138,34 @@ pub struct GitLabProject {
     pub git_http_url: Option<String>,
     pub git_ssh_url: Option<String>,
     pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertNotifyChannelRequest {
+    pub name: String,
+    #[serde(default = "default_notify_kind")]
+    pub kind: NotifyChannelKind,
+    pub webhook_url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenameViewRequest {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchViewRequest {
+    pub job_ids: Vec<Uuid>,
+    pub view_name: String,
+}
+
+fn default_notify_kind() -> NotifyChannelKind {
+    NotifyChannelKind::Wechat
 }
 
 fn default_view() -> String {

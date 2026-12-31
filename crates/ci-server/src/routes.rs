@@ -10,12 +10,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use ci_common::{
-    APP_NAME, APP_VERSION, AppError, AuthResponse, ChangePasswordRequest, CreateUserRequest,
-    GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest, JobSummary, LogEvent,
-    LoginRequest, RbacRole, TriggerBuildRequest, TriggerBuildResponse, UpdateUserRequest,
-    UpsertJobRequest, UpsertSshTargetRequest, WeChatConfig,
+    APP_NAME, APP_VERSION, AppError, AuthResponse, BatchViewRequest, ChangePasswordRequest,
+    CreateUserRequest, GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest, JobSummary,
+    LogEvent, LoginRequest, RbacRole, RenameViewRequest, TriggerBuildRequest,
+    TriggerBuildResponse, UpdateUserRequest, UpsertJobRequest, UpsertNotifyChannelRequest,
+    UpsertSshTargetRequest, WeChatConfig,
 };
-use ci_runner::import_jenkins_home;
+use ci_runner::{import_jenkins_home, send_test_notification};
 use ci_storage::{hash_password, verify_password};
 use futures_util::StreamExt;
 use http::{HeaderMap, StatusCode, Uri};
@@ -50,6 +51,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/ssh-targets", get(list_ssh_targets).post(create_ssh_target))
         .route("/admin/ssh-targets/{id}", delete(delete_ssh_target))
         .route("/admin/wechat", get(get_wechat).put(set_wechat))
+        .route("/admin/notify-channels", get(list_notify_channels).post(create_notify_channel))
+        .route("/admin/notify-channels/{id}", put(update_notify_channel).delete(delete_notify_channel))
+        .route("/admin/notify-channels/{id}/test", post(test_notify_channel))
+        .route("/admin/views/rename", post(rename_view))
+        .route("/admin/jobs/batch-view", post(batch_update_job_view))
         .route("/admin/import-jenkins", post(import_jenkins));
 
     Router::new()
@@ -262,17 +268,22 @@ async fn list_job_builds(
 
 async fn list_recent_builds(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     Query(q): Query<LimitQuery>,
 ) -> ApiResult<Json<Vec<ci_common::Build>>> {
-    Ok(Json(
-        state.storage.list_recent_builds(q.limit.unwrap_or(30)).await?,
-    ))
+    let builds = state.storage.list_recent_builds(q.limit.unwrap_or(60)).await?;
+    let mut visible = Vec::with_capacity(builds.len());
+    for b in builds {
+        if state.can_view_job(&claims, &b.job_name).await {
+            visible.push(b);
+        }
+    }
+    Ok(Json(visible))
 }
 
 async fn get_build(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     AxumPath(id): AxumPath<Uuid>,
 ) -> ApiResult<Json<ci_common::Build>> {
     let build = state
@@ -280,6 +291,9 @@ async fn get_build(
         .get_build(id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("构建记录不存在".into())))?;
+    if !state.can_view_job(&claims, &build.job_name).await {
+        return Err(ApiError(AppError::Forbidden("无权查看该构建记录".into())));
+    }
     Ok(Json(build))
 }
 
@@ -302,7 +316,7 @@ async fn cancel_build(
 
 async fn get_build_log(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     AxumPath(id): AxumPath<Uuid>,
 ) -> ApiResult<String> {
     let build = state
@@ -310,6 +324,9 @@ async fn get_build_log(
         .get_build(id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound("构建记录不存在".into())))?;
+    if !state.can_view_job(&claims, &build.job_name).await {
+        return Err(ApiError(AppError::Forbidden("无权查看该构建日志".into())));
+    }
     let content = tokio::fs::read_to_string(&build.log_path)
         .await
         .unwrap_or_default();
@@ -318,9 +335,18 @@ async fn get_build_log(
 
 async fn build_log_sse(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     AxumPath(id): AxumPath<Uuid>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>> {
+    let build = state
+        .storage
+        .get_build(id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("构建记录不存在".into())))?;
+    if !state.can_view_job(&claims, &build.job_name).await {
+        return Err(ApiError(AppError::Forbidden("无权查看该构建日志".into())));
+    }
+
     let (initial, live_rx) = if let Some(ch) = state.hub.get_log_channel(id) {
         let (mut snap, done, rx) = ch.snapshot_and_subscribe();
         if let Some((status, exit_code, duration_ms)) = done {
@@ -334,11 +360,6 @@ async fn build_log_sse(
             (snap, Some(rx))
         }
     } else {
-        let build = state
-            .storage
-            .get_build(id)
-            .await?
-            .ok_or_else(|| ApiError(AppError::NotFound("构建记录不存在".into())))?;
         let text = tokio::fs::read_to_string(&build.log_path)
             .await
             .unwrap_or_default();
@@ -381,26 +402,32 @@ async fn build_log_sse(
 
 async fn build_log_ws(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     AxumPath(id): AxumPath<Uuid>,
     ws: WebSocketUpgrade,
-) -> Response {
-    ws.on_upgrade(move |mut socket| async move {
+) -> ApiResult<Response> {
+    let build = state
+        .storage
+        .get_build(id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("构建记录不存在".into())))?;
+    if !state.can_view_job(&claims, &build.job_name).await {
+        return Err(ApiError(AppError::Forbidden("无权查看该构建日志".into())));
+    }
+    Ok(ws.on_upgrade(move |mut socket| async move {
         use axum::extract::ws::Message;
         let Some(ch) = state.hub.get_log_channel(id) else {
-            if let Ok(Some(build)) = state.storage.get_build(id).await {
-                let text = tokio::fs::read_to_string(&build.log_path).await.unwrap_or_default();
-                for (seq, line) in text.lines().enumerate() {
-                    let ev = LogEvent::Line { seq, text: line.to_string() };
-                    let _ = socket.send(Message::Text(serde_json::to_string(&ev).unwrap_or_default().into())).await;
-                }
-                let done = LogEvent::Done {
-                    status: build.status,
-                    exit_code: build.exit_code,
-                    duration_ms: build.duration_ms.unwrap_or(0),
-                };
-                let _ = socket.send(Message::Text(serde_json::to_string(&done).unwrap_or_default().into())).await;
+            let text = tokio::fs::read_to_string(&build.log_path).await.unwrap_or_default();
+            for (seq, line) in text.lines().enumerate() {
+                let ev = LogEvent::Line { seq, text: line.to_string() };
+                let _ = socket.send(Message::Text(serde_json::to_string(&ev).unwrap_or_default().into())).await;
             }
+            let done = LogEvent::Done {
+                status: build.status,
+                exit_code: build.exit_code,
+                duration_ms: build.duration_ms.unwrap_or(0),
+            };
+            let _ = socket.send(Message::Text(serde_json::to_string(&done).unwrap_or_default().into())).await;
             return;
         };
 
@@ -425,7 +452,7 @@ async fn build_log_ws(
             }
         }
     })
-    .into_response()
+    .into_response())
 }
 
 async fn gitlab_webhook(
@@ -574,6 +601,86 @@ async fn set_wechat(
     require_admin(&claims)?;
     state.storage.set_wechat_config(&cfg).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_notify_channels(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> ApiResult<Json<Vec<ci_common::NotifyChannel>>> {
+    require_admin(&claims)?;
+    Ok(Json(state.storage.list_notify_channels().await?))
+}
+
+async fn create_notify_channel(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<UpsertNotifyChannelRequest>,
+) -> ApiResult<(StatusCode, Json<ci_common::NotifyChannel>)> {
+    require_admin(&claims)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(state.storage.create_notify_channel(&req).await?),
+    ))
+}
+
+async fn update_notify_channel(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<UpsertNotifyChannelRequest>,
+) -> ApiResult<Json<ci_common::NotifyChannel>> {
+    require_admin(&claims)?;
+    Ok(Json(state.storage.update_notify_channel(id, &req).await?))
+}
+
+async fn delete_notify_channel(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    AxumPath(id): AxumPath<Uuid>,
+) -> ApiResult<StatusCode> {
+    require_admin(&claims)?;
+    state.storage.delete_notify_channel(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_notify_channel(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    AxumPath(id): AxumPath<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_admin(&claims)?;
+    let ch = state
+        .storage
+        .get_notify_channel(id)
+        .await?
+        .ok_or_else(|| ApiError(AppError::NotFound("通知渠道不存在".into())))?;
+    let cfg = state.storage.get_wechat_config().await.unwrap_or_default();
+    let client = reqwest::Client::new();
+    send_test_notification(&client, &ch, &cfg.public_base_url).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn rename_view(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<RenameViewRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_admin(&claims)?;
+    let updated = state.storage.rename_view(&req.from, &req.to).await?;
+    Ok(Json(serde_json::json!({ "updated": updated })))
+}
+
+async fn batch_update_job_view(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<BatchViewRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_admin(&claims)?;
+    let updated = state
+        .storage
+        .batch_update_job_view(&req.job_ids, &req.view_name)
+        .await?;
+    Ok(Json(serde_json::json!({ "updated": updated })))
 }
 
 async fn import_jenkins(

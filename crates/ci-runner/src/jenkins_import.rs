@@ -130,6 +130,7 @@ pub fn parse_freestyle_config(name: &str, xml: &str) -> UpsertJobRequest {
         timeout_secs: 1800,
         wx_notify: true,
         wx_webhook: None,
+        notify_channel_ids: Vec::new(),
     }
 }
 

@@ -122,9 +122,12 @@ pub struct Job {
     pub days_to_keep: i32,
     pub num_to_keep: i32,
     pub timeout_secs: u64,
-    /// Whether to push build notifications to WeChat Work.
+    /// Whether to push build notifications to configured channels.
     pub wx_notify: bool,
     pub wx_webhook: Option<String>,
+    /// Selected notification channel IDs. When empty and `wx_notify` is true, default enabled channels are used.
+    #[serde(default)]
+    pub notify_channel_ids: Vec<Uuid>,
     pub last_build_number: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -198,6 +201,42 @@ pub struct SshTarget {
     pub key_path: Option<String>,
     pub remote_dir: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyChannelKind {
+    Wechat,
+    Webhook,
+}
+
+impl NotifyChannelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wechat => "wechat",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("webhook") {
+            Self::Webhook
+        } else {
+            Self::Wechat
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyChannel {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: NotifyChannelKind,
+    pub webhook_url: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

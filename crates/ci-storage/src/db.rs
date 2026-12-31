@@ -75,6 +75,16 @@ impl Storage {
                 remote_dir TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS notify_channels (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'wechat',
+                webhook_url TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
@@ -93,6 +103,7 @@ impl Storage {
                 timeout_secs INTEGER NOT NULL DEFAULT 1800,
                 wx_notify INTEGER NOT NULL DEFAULT 1,
                 wx_webhook TEXT,
+                notify_channel_ids_json TEXT NOT NULL DEFAULT '[]',
                 last_build_number INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -126,6 +137,12 @@ impl Storage {
                 .await
                 .map_err(|e| AppError::Storage(format!("schema init failed: {e}")))?;
         }
+        // Seamless migration for existing databases created before multi-channel notifications.
+        let _ = sqlx::query(
+            "ALTER TABLE jobs ADD COLUMN notify_channel_ids_json TEXT NOT NULL DEFAULT '[]'",
+        )
+        .execute(&self.pool)
+        .await;
         Ok(())
     }
 

@@ -347,9 +347,14 @@ impl BuildRunner {
             exit_code,
         });
 
-        // WeChat Work notification (matches `init.groovy.d/wechat_work_notifier.groovy`)
+        // Multi-channel build notifications (WeChat Work Markdown / generic webhook)
         if let Ok(wx_cfg) = self.storage.get_wechat_config().await {
-            send_build_notification(&self.http_client, &wx_cfg, job, build).await;
+            let channels = self
+                .storage
+                .list_notify_channels()
+                .await
+                .unwrap_or_default();
+            send_build_notification(&self.http_client, &wx_cfg, &channels, job, build).await;
         }
 
         // Apply build discarder retention policy

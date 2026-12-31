@@ -185,6 +185,31 @@ code {
 }
 
 .side-footer { padding: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
+.admin-collapse {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(16, 24, 40, 0.55);
+  overflow: hidden;
+}
+.collapse-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  background: transparent;
+  border: none;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.collapse-head:hover { background: rgba(148, 163, 184, 0.08); color: var(--text); }
+.collapse-head .chev { margin-left: auto; transition: transform 0.18s ease; opacity: 0.7; }
+.collapse-head[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.collapse-body { padding: 4px 6px 6px; border-top: 1px solid rgba(148, 163, 184, 0.1); display: flex; flex-direction: column; gap: 2px; }
+.nav-item.sm { padding: 7px 9px; font-size: 12.5px; margin-bottom: 0; }
 .exec-meter {
   padding: 10px 12px;
   background: rgba(16, 24, 40, 0.72);
@@ -556,8 +581,103 @@ textarea.code-input { font-family: var(--mono); font-size: 12.5px; line-height: 
   cursor: pointer;
 }
 .switch-row.compact { padding-top: 4px; font-size: 12.5px; }
-.switch-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.switch-row input[type="checkbox"],
+.chip-toggle input[type="checkbox"],
+.chk-dark {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: rgba(7, 11, 20, 0.9);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s, border-color 0.14s;
+  padding: 0;
+  margin: 0;
+}
+.switch-row input[type="checkbox"]:hover,
+.chip-toggle input[type="checkbox"]:hover,
+.chk-dark:hover { border-color: var(--accent); }
+.switch-row input[type="checkbox"]:checked,
+.chip-toggle input[type="checkbox"]:checked,
+.chk-dark:checked {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  border-color: transparent;
+}
+.switch-row input[type="checkbox"]:checked::after,
+.chip-toggle input[type="checkbox"]:checked::after,
+.chk-dark:checked::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid #041019;
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg) translateY(-1px);
+}
+.chip-toggle input[type="checkbox"] { width: 14px; height: 14px; border-radius: 4px; }
+.chip-toggle input[type="checkbox"]:checked::after { width: 4px; height: 7px; }
 .checks-row { display: flex; gap: 16px; flex-wrap: wrap; }
+.quick-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.quick-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(16, 24, 40, 0.72);
+  color: var(--muted);
+  cursor: pointer;
+}
+.quick-chip:hover, .quick-chip.active { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.45); background: var(--accent-bg); }
+.channel-picker { display: flex; flex-wrap: wrap; gap: 8px; }
+.channel-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(7, 11, 20, 0.7);
+  font-size: 12.5px;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+.channel-opt:hover { border-color: rgba(56, 189, 248, 0.4); }
+.views-list { display: flex; flex-direction: column; gap: 8px; }
+.view-rename-row {
+  display: grid;
+  grid-template-columns: 1fr 70px auto;
+  gap: 8px;
+  align-items: center;
+}
+.batch-bar { display: flex; gap: 8px; align-items: center; }
+.batch-bar input { flex: 1; }
+.batch-jobs-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.batch-job-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(7, 11, 20, 0.6);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.batch-job-item:hover { border-color: rgba(56, 189, 248, 0.35); }
+.batch-job-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta-chip.editable { cursor: pointer; transition: border-color 0.14s, color 0.14s; }
+.meta-chip.editable:hover { border-color: var(--accent); color: var(--accent-2); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .form-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .form-grid .full { grid-column: 1 / -1; }

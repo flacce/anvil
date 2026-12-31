@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#070b14" />
+  <meta name="description" content="Single-binary Rust CI/CD Control Room" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="manifest" href="/manifest.json" />
   <title>Anvil — CI/CD Control Room</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -63,22 +66,6 @@
           <span>构建活动</span>
           <span id="nav-active-dot" class="pulse-dot hidden"></span>
         </button>
-
-        <div id="admin-nav-group" class="hidden">
-          <div class="nav-group-label">系统管理</div>
-          <button class="nav-item" data-page="ssh">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg>
-            <span>SSH 目标</span>
-          </button>
-          <button class="nav-item" data-page="users">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M17.5 14c2 .4 3.4 1.8 4 4.5"/></svg>
-            <span>用户与角色</span>
-          </button>
-          <button class="nav-item" data-page="settings">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.77 1.02 1.4 1.09H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
-            <span>通知与导入</span>
-          </button>
-        </div>
       </nav>
 
       <div class="side-footer">
@@ -90,6 +77,29 @@
           <div class="progress-track"><div id="exec-bar" class="progress-fill" style="width:0%"></div></div>
           <div id="exec-sub" class="muted xs">队列 0 · 运行中 0</div>
         </div>
+
+        <div id="admin-nav-group" class="admin-collapse hidden">
+          <button type="button" id="btn-toggle-admin-nav" class="collapse-head" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l7 4v6c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-4z"/></svg>
+            <span>系统管理</span>
+            <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div id="admin-nav-body" class="collapse-body hidden">
+            <button class="nav-item sm" data-page="ssh">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg>
+              <span>SSH 目标</span>
+            </button>
+            <button class="nav-item sm" data-page="users">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M17.5 14c2 .4 3.4 1.8 4 4.5"/></svg>
+              <span>用户与角色</span>
+            </button>
+            <button class="nav-item sm" data-page="settings">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8a6 6 0 00-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 01-3.4 0"/></svg>
+              <span>通知与导入</span>
+            </button>
+          </div>
+        </div>
+
         <div class="user-card">
           <div id="user-avatar" class="avatar">A</div>
           <div class="user-info">
@@ -150,6 +160,7 @@
 
           <div class="toolbar">
             <div id="view-tabs" class="pill-tabs"></div>
+            <button type="button" id="btn-manage-views" class="btn ghost xs hidden" title="重命名或批量归类视图">管理视图</button>
             <div class="spacer"></div>
             <select id="status-filter" class="select-sm">
               <option value="all">全部状态</option>
@@ -295,26 +306,50 @@
           <div class="page-head">
             <div>
               <h2>通知与导入</h2>
-              <p class="muted">配置企业微信群机器人通知及从现有 Jenkins 目录导入任务</p>
+              <p class="muted">管理多通知渠道（企业微信 / 通用 Webhook），每个任务可按需选择推送目标</p>
+            </div>
+            <div class="spacer"></div>
+            <button id="btn-new-channel" class="btn primary sm">+ 添加通知渠道</button>
+          </div>
+          <div class="panel" style="margin-bottom:14px">
+            <div class="panel-head">
+              <strong>通知渠道列表</strong>
+              <span class="muted xs">任务未指定特定渠道时，自动发送到已启用且标记为「默认」的渠道</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>类型</th>
+                    <th>Webhook 地址</th>
+                    <th>默认</th>
+                    <th>状态</th>
+                    <th class="right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="notify-tbody"></tbody>
+              </table>
             </div>
           </div>
+
           <div class="two-col">
             <form id="wechat-form" class="panel form-pad">
-              <div class="panel-head flush"><strong>企业微信通知 (WeChat Work)</strong></div>
+              <div class="panel-head flush"><strong>全局基础设置（兼容旧默认企微）</strong></div>
               <label class="switch-row">
                 <input type="checkbox" id="wx-enabled" />
-                <span>启用构建结果企业微信推送</span>
+                <span>无默认渠道时启用旧版默认企微 Webhook</span>
               </label>
               <div class="field">
-                <label for="wx-webhook">默认 Webhook URL</label>
+                <label for="wx-webhook">旧版默认 Webhook URL（可选）</label>
                 <input id="wx-webhook" type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
               </div>
               <div class="field">
                 <label for="wx-base-url">控制台公网访问地址 (用于通知跳转链接)</label>
-                <input id="wx-base-url" type="url" placeholder="http://ci.example.com:37721" />
+                <input id="wx-base-url" type="url" placeholder="http://ci.example.com:8081" />
               </div>
               <div class="form-actions">
-                <button type="submit" class="btn primary">保存通知配置</button>
+                <button type="submit" class="btn primary">保存基础设置</button>
               </div>
             </form>
 
@@ -362,7 +397,8 @@
             </div>
             <div class="field">
               <label>所属视图</label>
-              <input name="view_name" value="all" placeholder="e.g. backend / web / ops" />
+              <input name="view_name" id="job-view-input" value="all" placeholder="点选下方视图或输入新视图名" />
+              <div id="job-view-chips" class="quick-chips"></div>
             </div>
             <div class="field">
               <label>任务类型</label>
@@ -440,11 +476,15 @@
             <div class="field full">
               <label class="switch-row compact">
                 <input type="checkbox" name="wx_notify" checked />
-                <span>构建完成后发送企业微信通知</span>
+                <span>构建完成后发送通知</span>
               </label>
             </div>
             <div class="field full">
-              <label>任务独立企微 Webhook（留空则使用全局默认）</label>
+              <label>指定通知渠道（可多选；都不勾选则使用默认启用渠道）</label>
+              <div id="job-notify-channels" class="channel-picker"></div>
+            </div>
+            <div class="field full">
+              <label>任务独立企微 Webhook（可选，优先级低于已选渠道）</label>
               <input name="wx_webhook" type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
             </div>
           </div>
@@ -634,6 +674,89 @@
         <button type="submit" class="btn primary">确认修改</button>
       </div>
     </form>
+  </div>
+
+  <!-- Modal: Notify Channel Create / Edit -->
+  <div id="notify-modal" class="modal hidden">
+    <form id="notify-form" class="modal-panel sm">
+      <div class="modal-head">
+        <strong id="notify-modal-title">添加通知渠道</strong>
+        <div class="spacer"></div>
+        <button type="button" class="icon-btn" data-close="notify-modal">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <div class="field full"><label>渠道名称 *</label><input id="nc-name" required placeholder="e.g. 前端发布群 / 后端告警群" /></div>
+        <div class="field">
+          <label>渠道类型</label>
+          <select id="nc-kind">
+            <option value="wechat">企业微信 (Markdown)</option>
+            <option value="webhook">通用 Webhook (JSON POST)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>选项</label>
+          <div class="checks-row" style="padding-top:6px">
+            <label class="switch-row compact"><input type="checkbox" id="nc-enabled" checked /><span>启用</span></label>
+            <label class="switch-row compact"><input type="checkbox" id="nc-default" /><span>设为默认</span></label>
+          </div>
+        </div>
+        <div class="field full"><label>Webhook URL *</label><input id="nc-url" required placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." /></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-close="notify-modal">取消</button>
+        <button type="submit" class="btn primary">保存渠道</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Drawer: Manage Views -->
+  <div id="views-drawer" class="drawer-backdrop hidden">
+    <div class="drawer wide">
+      <div class="drawer-head">
+        <div>
+          <strong>管理视图与批量归类</strong>
+          <div class="muted xs">一键重命名视图，或勾选多个任务批量移动到目标视图</div>
+        </div>
+        <div class="spacer"></div>
+        <button type="button" class="icon-btn" data-close="views-drawer">✕</button>
+      </div>
+      <div class="drawer-body">
+        <div class="form-section">
+          <div class="section-title">现有视图（点击改名）</div>
+          <div id="views-rename-list" class="views-list"></div>
+        </div>
+        <div class="form-section">
+          <div class="section-title-row">
+            <span class="section-title">批量移动任务视图</span>
+            <span id="batch-selected-count" class="muted xs mono">已选 0 个</span>
+          </div>
+          <div class="batch-bar">
+            <input id="batch-target-view" type="text" placeholder="目标视图名（点选上方视图或输入新视图）" />
+            <button type="button" id="btn-batch-select-all" class="btn ghost sm">全选</button>
+            <button type="button" id="btn-batch-move" class="btn primary sm">批量移动</button>
+          </div>
+          <div id="batch-jobs-list" class="batch-jobs-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Custom Confirm -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-panel xs">
+      <div class="modal-head">
+        <strong id="confirm-title">确认操作</strong>
+        <div class="spacer"></div>
+        <button type="button" class="icon-btn" id="confirm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-msg" class="muted" style="margin:0;line-height:1.6"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" id="confirm-cancel">取消</button>
+        <button type="button" class="btn danger" id="confirm-ok">确认</button>
+      </div>
+    </div>
   </div>
 
   <!-- Toast Stack -->

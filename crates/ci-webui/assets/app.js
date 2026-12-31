@@ -15,11 +15,15 @@
     jobs: [],
     builds: [],
     sshTargets: [],
+    notifyChannels: [],
     users: [],
     roles: [],
     editingJobId: null,
     editingUserId: null,
+    editingChannelId: null,
     triggerJob: null,
+    adminNavOpen: localStorage.getItem('anvil_admin_nav_open') === '1',
+    deepLinkHandled: false,
     log: {
       buildId: null,
       jobId: null,
@@ -61,6 +65,31 @@
       el.style.transition = 'opacity 0.25s';
       setTimeout(() => el.remove(), 260);
     }, 3200);
+  }
+
+  function uiConfirm(msg, title = '确认操作') {
+    return new Promise((resolve) => {
+      const modal = $('#confirm-modal');
+      $('#confirm-title').textContent = title;
+      $('#confirm-msg').textContent = msg;
+      modal.classList.remove('hidden');
+      const done = (val) => {
+        modal.classList.add('hidden');
+        resolve(val);
+      };
+      $('#confirm-ok').onclick = () => done(true);
+      $('#confirm-cancel').onclick = () => done(false);
+      $('#confirm-close').onclick = () => done(false);
+    });
+  }
+
+  function setAdminNavOpen(open) {
+    state.adminNavOpen = !!open;
+    localStorage.setItem('anvil_admin_nav_open', state.adminNavOpen ? '1' : '0');
+    const btn = $('#btn-toggle-admin-nav');
+    const body = $('#admin-nav-body');
+    if (btn) btn.setAttribute('aria-expanded', state.adminNavOpen ? 'true' : 'false');
+    if (body) body.classList.toggle('hidden', !state.adminNavOpen);
   }
 
   function fmtDuration(ms) {
@@ -222,10 +251,18 @@
     $('#user-role').textContent = isAdmin() ? '管理员' : '普通用户';
     $('#admin-nav-group').classList.toggle('hidden', !isAdmin());
     $('#btn-new-job').classList.toggle('hidden', !isAdmin());
+    $('#btn-manage-views').classList.toggle('hidden', !isAdmin());
+    setAdminNavOpen(state.adminNavOpen);
 
     setLayout(state.layout);
     navigate('pipelines');
-    refreshAll();
+    refreshAll().then(() => {
+      if (!state.deepLinkHandled) {
+        state.deepLinkHandled = true;
+        const bid = new URLSearchParams(window.location.search).get('build');
+        if (bid) openLog({ buildId: bid, jobId: null, jobName: '构建日志', buildNumber: null, status: 'running' });
+      }
+    });
     if (state.refreshTimer) clearInterval(state.refreshTimer);
     state.refreshTimer = setInterval(() => {
       if (state.token && document.visibilityState === 'visible') refreshCore();
@@ -242,7 +279,7 @@
     if (page === 'activity') loadActivity();
     if (page === 'ssh') loadSshTargets();
     if (page === 'users') loadUsersAndRoles();
-    if (page === 'settings') loadWechatConfig();
+    if (page === 'settings') loadSettingsPage();
   }
 
   function setLayout(layout) {
@@ -270,11 +307,15 @@
   async function refreshAll() {
     await refreshCore();
     if (isAdmin()) {
-      try { state.sshTargets = await api('/api/admin/ssh-targets'); } catch (_) {}
+      try {
+        const [ssh, ch] = await Promise.all([api('/api/admin/ssh-targets'), api('/api/admin/notify-channels')]);
+        state.sshTargets = ssh;
+        state.notifyChannels = ch;
+      } catch (_) {}
     }
     if (state.page === 'ssh') renderSshTargets();
     if (state.page === 'users') loadUsersAndRoles();
-    if (state.page === 'settings') loadWechatConfig();
+    if (state.page === 'settings') loadSettingsPage();
   }
 
   function renderHealth() {
@@ -385,7 +426,7 @@
                       <div style="font-weight:600;color:var(--text)">${esc(job.name)}</div>
                       ${job.description ? `<div class="muted xs table-desc" title="${esc(job.description)}">${esc(job.description)}</div>` : ''}
                     </td>
-                    <td><span class="meta-chip">${esc(job.view_name)}</span></td>
+                    <td><span class="meta-chip${isAdmin() ? ' editable' : ''}" ${isAdmin() ? `data-act="quick-view" data-id="${job.id}" title="点击快速修改视图"` : ''}>${esc(job.view_name)}</span></td>
                     <td><span class="meta-chip kind-${esc(job.kind)}">${esc(job.kind)}</span></td>
                     <td class="mono xs">${esc(job.git_branch || '—')}</td>
                     <td class="xs muted">${last_build ? `${esc(last_build.triggered_by)} · ${fmtRelTime(last_build.created_at)}` : '—'}</td>
@@ -420,7 +461,7 @@
             </div>
             <div class="job-meta-row">
               <span class="meta-chip kind-${esc(job.kind)}">${esc(job.kind)}</span>
-              <span class="meta-chip">${esc(job.view_name)}</span>
+              <span class="meta-chip${isAdmin() ? ' editable' : ''}" ${isAdmin() ? `data-act="quick-view" data-id="${job.id}" title="点击快速修改视图"` : ''}>${esc(job.view_name)}</span>
               ${job.git_url ? `<span class="meta-chip">${esc(job.git_branch)}</span>` : ''}
               ${job.params?.length ? `<span class="meta-chip">参数 ${job.params.length}</span>` : ''}
               ${job.ssh_target_id ? `<span class="meta-chip">SSH</span>` : ''}
@@ -457,6 +498,7 @@
         }
         if (act === 'history') openHistory(item.job);
         if (act === 'edit') openJobDrawer(item.job);
+        if (act === 'quick-view') quickSwitchJobView(item.job);
       };
     });
   }
@@ -529,12 +571,44 @@
     $('#job-drawer-sub').textContent = job ? `ID: ${job.id}` : '配置流水线源码、构建脚本与通知策略';
     $('#btn-delete-job').classList.toggle('hidden', !job);
 
-    if (isAdmin() && !state.sshTargets.length) {
-      try { state.sshTargets = await api('/api/admin/ssh-targets'); } catch (_) {}
+    if (isAdmin()) {
+      try {
+        const [ssh, ch] = await Promise.all([
+          state.sshTargets.length ? Promise.resolve(state.sshTargets) : api('/api/admin/ssh-targets'),
+          api('/api/admin/notify-channels'),
+        ]);
+        state.sshTargets = ssh;
+        state.notifyChannels = ch;
+      } catch (_) {}
     }
     const sel = $('#job-ssh-select');
     sel.innerHTML = `<option value="">不发布到远程 SSH</option>` +
       state.sshTargets.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.username)}@${esc(t.host)}:${t.port})</option>`).join('');
+
+    // Quick view chips
+    const viewChips = $('#job-view-chips');
+    const existingViews = [...new Set(state.jobs.map((x) => x.job.view_name).filter(Boolean))];
+    viewChips.innerHTML = existingViews.map((v) => `<button type="button" class="quick-chip" data-chip-view="${esc(v)}">${esc(v)}</button>`).join('');
+    $$('[data-chip-view]', viewChips).forEach((btn) => {
+      btn.onclick = () => {
+        $('#job-view-input').value = btn.dataset.chipView;
+        $$('[data-chip-view]', viewChips).forEach((b) => b.classList.toggle('active', b === btn));
+      };
+    });
+
+    // Multi-channel notification picker
+    const chWrap = $('#job-notify-channels');
+    const selectedIds = new Set(job?.notify_channel_ids || []);
+    if (state.notifyChannels.length) {
+      chWrap.innerHTML = state.notifyChannels.map((c) => `
+        <label class="channel-opt">
+          <input type="checkbox" class="chk-dark" data-ch-id="${esc(c.id)}" ${selectedIds.has(c.id) ? 'checked' : ''} />
+          <span>${esc(c.name)}</span>
+          <span class="muted xs">${esc(c.kind)}${c.is_default ? ' · 默认' : ''}${!c.enabled ? ' · 停用' : ''}</span>
+        </label>`).join('');
+    } else {
+      chWrap.innerHTML = '<span class="muted xs">尚未创建通知渠道，可前往「系统管理 → 通知与导入」添加</span>';
+    }
 
     const paramsWrap = $('#job-params-list');
     paramsWrap.innerHTML = '';
@@ -593,6 +667,7 @@
       timeout_secs: Number(form.timeout_secs.value || 1800),
       wx_notify: form.wx_notify.checked,
       wx_webhook: form.wx_webhook.value.trim() || null,
+      notify_channel_ids: $$('[data-ch-id]:checked', $('#job-notify-channels')).map((el) => el.dataset.chId),
     };
 
     try {
@@ -613,7 +688,7 @@
   async function deleteCurrentJob() {
     if (!state.editingJobId) return;
     const item = state.jobs.find((x) => x.job.id === state.editingJobId);
-    if (!confirm(`确定删除任务「${item?.job.name || ''}」？该操作不可恢复。`)) return;
+    if (!(await uiConfirm(`确定删除任务「${item?.job.name || ''}」？该操作不可恢复。`, '删除任务'))) return;
     try {
       await api(`/api/jobs/${state.editingJobId}`, { method: 'DELETE' });
       $('#job-drawer').classList.add('hidden');
@@ -622,6 +697,57 @@
     } catch (err) {
       toast(err.message, 'err');
     }
+  }
+
+  // Quick & Batch View Management
+  function quickSwitchJobView(job) {
+    openViewsDrawer(job.id, job.view_name);
+  }
+
+  function openViewsDrawer(preselectJobId = null, prefillTarget = '') {
+    const renameWrap = $('#views-rename-list');
+    const views = [...new Set(state.jobs.map((x) => x.job.view_name).filter(Boolean))];
+    renameWrap.innerHTML = views.map((v) => {
+      const count = state.jobs.filter((x) => x.job.view_name === v).length;
+      return `
+        <div class="view-rename-row">
+          <input type="text" data-old-view="${esc(v)}" value="${esc(v)}" />
+          <span class="muted xs mono">${count} 个任务</span>
+          <button type="button" class="btn ghost xs" data-rename-btn="${esc(v)}">重命名</button>
+        </div>`;
+    }).join('') || '<div class="muted xs">暂无视图</div>';
+
+    $$('[data-rename-btn]', renameWrap).forEach((btn) => {
+      btn.onclick = async () => {
+        const from = btn.dataset.renameBtn;
+        const input = renameWrap.querySelector(`input[data-old-view="${CSS.escape(from)}"]`);
+        const to = input?.value.trim();
+        if (!to || to === from) return;
+        try {
+          const res = await api('/api/admin/views/rename', { method: 'POST', body: JSON.stringify({ from, to }) });
+          toast(`已将「${from}」重命名为「${to}」（${res.updated} 个任务）`, 'ok');
+          if (state.view === from) state.view = to;
+          await refreshCore();
+          openViewsDrawer();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+    });
+
+    $('#batch-target-view').value = prefillTarget || (state.view === 'all' ? '' : state.view);
+    const listWrap = $('#batch-jobs-list');
+    listWrap.innerHTML = state.jobs.map(({ job }) => `
+      <label class="batch-job-item">
+        <input type="checkbox" class="chk-dark" data-batch-job="${esc(job.id)}" ${preselectJobId === job.id ? 'checked' : ''} />
+        <span class="batch-job-name" title="${esc(job.name)}">${esc(job.name)}</span>
+        <span class="meta-chip">${esc(job.view_name)}</span>
+      </label>`).join('');
+    const updateCount = () => {
+      $('#batch-selected-count').textContent = `已选 ${$$('[data-batch-job]:checked', listWrap).length} 个`;
+    };
+    $$('[data-batch-job]', listWrap).forEach((cb) => { cb.onchange = updateCount; });
+    updateCount();
+
+    $('#views-drawer').classList.remove('hidden');
   }
 
   // Build History Drawer
@@ -871,7 +997,7 @@
       </tr>`).join('');
     $$('[data-del-ssh]', tbody).forEach((btn) => {
       btn.onclick = async () => {
-        if (!confirm('确认删除该 SSH 目标？')) return;
+        if (!(await uiConfirm('确认删除该 SSH 目标？', '删除 SSH 目标'))) return;
         try {
           await api(`/api/admin/ssh-targets/${btn.dataset.delSsh}`, { method: 'DELETE' });
           toast('已删除 SSH 目标', 'ok');
@@ -925,7 +1051,7 @@
     });
     $$('[data-del-user]', ut).forEach((btn) => {
       btn.onclick = async () => {
-        if (!confirm('确认删除该用户？')) return;
+        if (!(await uiConfirm('确认删除该用户？该操作不可恢复。', '删除用户'))) return;
         try {
           await api(`/api/admin/users/${btn.dataset.delUser}`, { method: 'DELETE' });
           toast('用户已删除', 'ok');
@@ -982,16 +1108,76 @@
     $('#r-preview').textContent = typeof res === 'number' ? `当前正则匹配 ${res} / ${state.jobs.length} 个任务` : res;
   }
 
-  // Settings / WeChat / Import
-  async function loadWechatConfig() {
+  // Settings / Notify Channels / WeChat / Import
+  async function loadSettingsPage() {
     try {
-      const cfg = await api('/api/admin/wechat');
+      const [cfg, channels] = await Promise.all([api('/api/admin/wechat'), api('/api/admin/notify-channels')]);
       $('#wx-enabled').checked = !!cfg.enabled;
       $('#wx-webhook').value = cfg.default_webhook || '';
       $('#wx-base-url').value = cfg.public_base_url || window.location.origin;
+      state.notifyChannels = channels;
+      renderNotifyChannels();
     } catch (err) {
       toast(err.message, 'err');
     }
+  }
+
+  function renderNotifyChannels() {
+    const tbody = $('#notify-tbody');
+    if (!state.notifyChannels.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">暂无通知渠道，点击右上角「+ 添加通知渠道」配置企微群机器人或通用 Webhook</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.notifyChannels.map((c) => `
+      <tr>
+        <td style="font-weight:600;color:var(--text)">${esc(c.name)}</td>
+        <td><span class="meta-chip">${esc(c.kind)}</span></td>
+        <td class="mono xs table-desc" title="${esc(c.webhook_url)}">${esc(c.webhook_url)}</td>
+        <td>${c.is_default ? '<span class="status-pill running">默认</span>' : '<span class="muted xs">—</span>'}</td>
+        <td><span class="status-pill ${c.enabled ? 'success' : 'disabled'}">${c.enabled ? '启用' : '停用'}</span></td>
+        <td class="right">
+          <div class="row-actions">
+            <button class="btn ghost xs" data-test-ch="${c.id}">测试</button>
+            <button class="btn ghost xs" data-edit-ch="${c.id}">编辑</button>
+            <button class="btn danger xs" data-del-ch="${c.id}">删除</button>
+          </div>
+        </td>
+      </tr>`).join('');
+
+    $$('[data-test-ch]', tbody).forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/admin/notify-channels/${btn.dataset.testCh}/test`, { method: 'POST' });
+          toast('测试消息已发送', 'ok');
+        } catch (err) { toast(err.message, 'err'); }
+        finally { btn.disabled = false; }
+      };
+    });
+    $$('[data-edit-ch]', tbody).forEach((btn) => {
+      btn.onclick = () => openNotifyModal(state.notifyChannels.find((c) => c.id === btn.dataset.editCh));
+    });
+    $$('[data-del-ch]', tbody).forEach((btn) => {
+      btn.onclick = async () => {
+        if (!(await uiConfirm('确认删除该通知渠道？', '删除渠道'))) return;
+        try {
+          await api(`/api/admin/notify-channels/${btn.dataset.delCh}`, { method: 'DELETE' });
+          toast('通知渠道已删除', 'ok');
+          loadSettingsPage();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+    });
+  }
+
+  function openNotifyModal(ch = null) {
+    state.editingChannelId = ch ? ch.id : null;
+    $('#notify-modal-title').textContent = ch ? `编辑渠道 · ${ch.name}` : '添加通知渠道';
+    $('#nc-name').value = ch ? ch.name : '';
+    $('#nc-kind').value = ch ? ch.kind : 'wechat';
+    $('#nc-url').value = ch ? ch.webhook_url : '';
+    $('#nc-enabled').checked = ch ? !!ch.enabled : true;
+    $('#nc-default').checked = ch ? !!ch.is_default : false;
+    $('#notify-modal').classList.remove('hidden');
   }
 
   // Event bindings
@@ -1015,6 +1201,48 @@
   };
 
   $$('.nav-item').forEach((btn) => { btn.onclick = () => navigate(btn.dataset.page); });
+  $('#btn-toggle-admin-nav').onclick = () => setAdminNavOpen(!state.adminNavOpen);
+  $('#btn-manage-views').onclick = () => openViewsDrawer();
+  $('#btn-batch-select-all').onclick = () => {
+    const boxes = $$('[data-batch-job]', $('#batch-jobs-list'));
+    const allChecked = boxes.length && boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !allChecked; });
+    $('#batch-selected-count').textContent = `已选 ${$$('[data-batch-job]:checked', $('#batch-jobs-list')).length} 个`;
+  };
+  $('#btn-batch-move').onclick = async () => {
+    const view_name = $('#batch-target-view').value.trim();
+    const job_ids = $$('[data-batch-job]:checked', $('#batch-jobs-list')).map((b) => b.dataset.batchJob);
+    if (!view_name) return toast('请输入目标视图名称', 'err');
+    if (!job_ids.length) return toast('请先勾选至少一个任务', 'err');
+    try {
+      const res = await api('/api/admin/jobs/batch-view', { method: 'POST', body: JSON.stringify({ job_ids, view_name }) });
+      toast(`已移动 ${res.updated} 个任务到「${view_name}」`, 'ok');
+      await refreshCore();
+      openViewsDrawer();
+    } catch (err) { toast(err.message, 'err'); }
+  };
+  $('#btn-new-channel').onclick = () => openNotifyModal(null);
+  $('#notify-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const payload = {
+      name: $('#nc-name').value.trim(),
+      kind: $('#nc-kind').value,
+      webhook_url: $('#nc-url').value.trim(),
+      enabled: $('#nc-enabled').checked,
+      is_default: $('#nc-default').checked,
+    };
+    try {
+      if (state.editingChannelId) {
+        await api(`/api/admin/notify-channels/${state.editingChannelId}`, { method: 'PUT', body: JSON.stringify(payload) });
+        toast('通知渠道已更新', 'ok');
+      } else {
+        await api('/api/admin/notify-channels', { method: 'POST', body: JSON.stringify(payload) });
+        toast('通知渠道已添加', 'ok');
+      }
+      $('#notify-modal').classList.add('hidden');
+      loadSettingsPage();
+    } catch (err) { toast(err.message, 'err'); }
+  };
   $('#btn-mobile-menu').onclick = () => $('#sidebar').classList.toggle('open');
   $('#btn-logout').onclick = () => logout(false);
   $('#btn-refresh').onclick = () => { refreshAll(); toast('已刷新'); };
