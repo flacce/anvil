@@ -1517,7 +1517,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                                             <circle cx="12" cy="5.5" r="1.5"/>
                                                                             <path d="M4 5v6M12 7c0 2.5-2 3.5-8 3.5"/>
                                                                         </svg>
-                                                                        <span class="mono">{branch_name}</span>
+                                                                        <span class="mono">{branch_name.clone()}</span>
                                                                     </span>
                                                                     {https_repo.map(|(url, host)| view! {
                                                                         {move || {
