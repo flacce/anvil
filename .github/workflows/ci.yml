@@ -14,7 +14,7 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly with musl target
         uses: dtolnay/rust-toolchain@nightly
@@ -35,7 +35,7 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-musl --bin anvil
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anvil-linux-x86_64
           path: target/x86_64-unknown-linux-musl/release/anvil

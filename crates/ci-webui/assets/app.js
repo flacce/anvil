@@ -19,6 +19,7 @@
     users: [],
     roles: [],
     editingJobId: null,
+    jobFormSnapshot: '',
     editingUserId: null,
     editingChannelId: null,
     triggerJob: null,
@@ -636,7 +637,46 @@
       form.wx_notify.checked = true;
     }
 
+    state.jobFormSnapshot = snapshotJobForm();
     $('#job-drawer').classList.remove('hidden');
+  }
+
+  function snapshotJobForm() {
+    const form = $('#job-form');
+    const params = $$('.param-row', $('#job-params-list')).map((row) => ({
+      name: row.querySelector('[data-k="name"]').value.trim(),
+      default_value: row.querySelector('[data-k="default_value"]').value,
+      description: row.querySelector('[data-k="description"]').value.trim(),
+    }));
+    const chIds = $$('[data-ch-id]:checked', $('#job-notify-channels')).map((el) => el.dataset.chId).sort();
+    return JSON.stringify({
+      name: form.name.value,
+      view_name: form.view_name.value,
+      description: form.description.value,
+      kind: form.kind.value,
+      enabled: form.enabled.checked,
+      git_url: form.git_url.value,
+      git_branch: form.git_branch.value,
+      maven_args: form.maven_args.value,
+      shell_script: form.shell_script.value,
+      ssh_target_id: form.ssh_target_id.value,
+      days_to_keep: form.days_to_keep.value,
+      num_to_keep: form.num_to_keep.value,
+      timeout_secs: form.timeout_secs.value,
+      wx_notify: form.wx_notify.checked,
+      wx_webhook: form.wx_webhook.value,
+      params,
+      chIds,
+    });
+  }
+
+  async function requestCloseJobDrawer() {
+    const dirty = state.jobFormSnapshot && snapshotJobForm() !== state.jobFormSnapshot;
+    if (dirty && !(await uiConfirm('当前任务有未保存的修改，确定放弃修改并关闭吗？', '放弃未保存修改'))) {
+      return;
+    }
+    state.jobFormSnapshot = '';
+    $('#job-drawer').classList.add('hidden');
   }
 
   async function saveJob(e) {
@@ -678,6 +718,7 @@
         await api('/api/jobs', { method: 'POST', body: JSON.stringify(payload) });
         toast(`任务 ${payload.name} 已创建`, 'ok');
       }
+      state.jobFormSnapshot = '';
       $('#job-drawer').classList.add('hidden');
       refreshCore();
     } catch (err) {
@@ -714,6 +755,7 @@
           <input type="text" data-old-view="${esc(v)}" value="${esc(v)}" />
           <span class="muted xs mono">${count} 个任务</span>
           <button type="button" class="btn ghost xs" data-rename-btn="${esc(v)}">重命名</button>
+          <button type="button" class="btn danger xs" data-del-view-btn="${esc(v)}">删除</button>
         </div>`;
     }).join('') || '<div class="muted xs">暂无视图</div>';
 
@@ -727,6 +769,23 @@
           const res = await api('/api/admin/views/rename', { method: 'POST', body: JSON.stringify({ from, to }) });
           toast(`已将「${from}」重命名为「${to}」（${res.updated} 个任务）`, 'ok');
           if (state.view === from) state.view = to;
+          await refreshCore();
+          openViewsDrawer();
+        } catch (err) { toast(err.message, 'err'); }
+      };
+    });
+
+    $$('[data-del-view-btn]', renameWrap).forEach((btn) => {
+      btn.onclick = async () => {
+        const from = btn.dataset.delViewBtn;
+        const count = state.jobs.filter((x) => x.job.view_name === from).length;
+        const fallback = from === 'ungrouped' ? 'ops' : 'ungrouped';
+        const ok = await uiConfirm(`确定删除视图「${from}」？该视图下的 ${count} 个任务将自动移至「${fallback}」。`, '删除视图');
+        if (!ok) return;
+        try {
+          await api('/api/admin/views/rename', { method: 'POST', body: JSON.stringify({ from, to: fallback }) });
+          toast(`已删除视图「${from}」，${count} 个任务已移至「${fallback}」`, 'ok');
+          if (state.view === from) state.view = 'all';
           await refreshCore();
           openViewsDrawer();
         } catch (err) { toast(err.message, 'err'); }
@@ -1262,11 +1321,16 @@
   $$('[data-layout]').forEach((b) => { b.onclick = () => setLayout(b.dataset.layout); });
 
   $$('[data-close]').forEach((btn) => {
-    btn.onclick = () => $(`#${btn.dataset.close}`).classList.add('hidden');
+    btn.onclick = () => {
+      const target = btn.dataset.close;
+      if (target === 'job-drawer') requestCloseJobDrawer();
+      else $(`#${target}`).classList.add('hidden');
+    };
   });
-  $$('.drawer-backdrop, .modal').forEach((el) => {
-    if (el.id === 'log-modal') return;
-    el.addEventListener('click', (e) => { if (e.target === el) el.classList.add('hidden'); });
+  // Only allow backdrop-click close for read-only history drawer;
+  // editing drawers/modals never close on accidental outside clicks.
+  $('#history-drawer')?.addEventListener('click', (e) => {
+    if (e.target.id === 'history-drawer') $('#history-drawer').classList.add('hidden');
   });
 
   // Log terminal controls
@@ -1430,8 +1494,11 @@
       e.preventDefault();
       if (state.token) $('#global-search').focus();
     } else if (e.key === 'Escape') {
-      if (!$('#log-modal').classList.contains('hidden')) closeLog(false);
-      else $$('.drawer-backdrop, .modal').forEach((el) => el.classList.add('hidden'));
+      if (!$('#confirm-modal').classList.contains('hidden')) $('#confirm-cancel').click();
+      else if (!$('#log-modal').classList.contains('hidden')) closeLog(false);
+      else if (!$('#job-drawer').classList.contains('hidden')) requestCloseJobDrawer();
+      else if (!$('#history-drawer').classList.contains('hidden')) $('#history-drawer').classList.add('hidden');
+      else if (!$('#build-modal').classList.contains('hidden')) $('#build-modal').classList.add('hidden');
     }
   });
 
