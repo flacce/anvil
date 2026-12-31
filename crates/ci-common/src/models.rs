@@ -239,6 +239,19 @@ pub struct NotifyChannel {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitAuthConfig {
+    /// Optional hostname filter (e.g. `git.example.com`). Empty applies to all HTTPS repos.
+    #[serde(default)]
+    pub host: String,
+    /// HTTPS Git username (e.g. `oauth2` for GitLab PAT or a regular username).
+    #[serde(default)]
+    pub username: String,
+    /// Secret token or password (never returned in API GET responses).
+    #[serde(default)]
+    pub token: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeChatConfig {
     pub enabled: bool,

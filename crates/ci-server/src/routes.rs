@@ -11,10 +11,10 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use ci_common::{
     APP_NAME, APP_VERSION, AppError, AuthResponse, BatchViewRequest, ChangePasswordRequest,
-    CreateUserRequest, GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest, JobSummary,
-    LogEvent, LoginRequest, RbacRole, RenameViewRequest, TriggerBuildRequest,
-    TriggerBuildResponse, UpdateUserRequest, UpsertJobRequest, UpsertNotifyChannelRequest,
-    UpsertSshTargetRequest, WeChatConfig,
+    CreateUserRequest, GitAuthStatus, GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest,
+    JobSummary, LogEvent, LoginRequest, RbacRole, RenameViewRequest, TriggerBuildRequest,
+    TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest, UpsertJobRequest,
+    UpsertNotifyChannelRequest, UpsertSshTargetRequest, WeChatConfig,
 };
 use ci_runner::{import_jenkins_home, send_test_notification};
 use ci_storage::{hash_password, verify_password};
@@ -51,6 +51,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/ssh-targets", get(list_ssh_targets).post(create_ssh_target))
         .route("/admin/ssh-targets/{id}", delete(delete_ssh_target))
         .route("/admin/wechat", get(get_wechat).put(set_wechat))
+        .route("/admin/git-auth", get(get_git_auth).put(set_git_auth))
         .route("/admin/notify-channels", get(list_notify_channels).post(create_notify_channel))
         .route("/admin/notify-channels/{id}", put(update_notify_channel).delete(delete_notify_channel))
         .route("/admin/notify-channels/{id}/test", post(test_notify_channel))
@@ -601,6 +602,41 @@ async fn set_wechat(
     require_admin(&claims)?;
     state.storage.set_wechat_config(&cfg).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_git_auth(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> ApiResult<Json<GitAuthStatus>> {
+    require_admin(&claims)?;
+    let cfg = state.storage.get_git_auth_config().await?;
+    Ok(Json(GitAuthStatus {
+        host: cfg.host,
+        username: cfg.username,
+        has_token: !cfg.token.trim().is_empty(),
+    }))
+}
+
+async fn set_git_auth(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Json(req): Json<UpdateGitAuthRequest>,
+) -> ApiResult<Json<GitAuthStatus>> {
+    require_admin(&claims)?;
+    let mut cfg = state.storage.get_git_auth_config().await?;
+    cfg.host = req.host.trim().to_string();
+    cfg.username = req.username.trim().to_string();
+    if req.clear_token {
+        cfg.token.clear();
+    } else if !req.token.trim().is_empty() {
+        cfg.token = req.token.trim().to_string();
+    }
+    state.storage.set_git_auth_config(&cfg).await?;
+    Ok(Json(GitAuthStatus {
+        host: cfg.host,
+        username: cfg.username,
+        has_token: !cfg.token.trim().is_empty(),
+    }))
 }
 
 async fn list_notify_channels(

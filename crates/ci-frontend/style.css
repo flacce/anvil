@@ -544,6 +544,8 @@ kbd {
 .btn.ghost:hover { background: rgba(148, 163, 184, 0.1); color: var(--text); }
 .btn.danger { background: var(--err-bg); color: var(--err-text); border-color: rgba(244, 63, 94, 0.38); }
 .btn.danger:hover { background: rgba(244, 63, 94, 0.24); }
+.btn.warn { background: var(--warn-bg); color: var(--warn-text); border-color: rgba(245, 158, 11, 0.55); font-weight: 600; }
+.btn.warn:hover { background: rgba(245, 158, 11, 0.25); }
 .icon-btn {
   width: 30px;
   height: 30px;

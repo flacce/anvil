@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ci_common::{
-    AppError, AppResult, Build, BuildEvent, BuildStatus, Job, SshTarget,
+    AppError, AppResult, Build, BuildEvent, BuildStatus, GitAuthConfig, Job, SshTarget,
 };
 use ci_realtime::{BuildHub, BuildLogChannel};
 use ci_storage::Storage;
@@ -202,7 +202,8 @@ impl BuildRunner {
             )
             .await;
 
-            match sync_git_repo(&workspace, repo_url, branch, &mut log_file, &log_ch, &mut cancel_rx).await {
+            let git_auth = self.storage.get_git_auth_config().await.unwrap_or_default();
+            match sync_git_repo(&workspace, repo_url, branch, &git_auth, &mut log_file, &log_ch, &mut cancel_rx).await {
                 Ok((commit, msg)) => {
                     let _ = self
                         .storage
@@ -391,17 +392,56 @@ async fn write_log(
     Ok(())
 }
 
+fn git_auth_matches(auth: &GitAuthConfig, repo_url: &str) -> bool {
+    if auth.token.trim().is_empty() || !repo_url.starts_with("https://") {
+        return false;
+    }
+    let filter = auth.host.trim();
+    if filter.is_empty() {
+        return true;
+    }
+    let without_scheme = repo_url.trim_start_matches("https://");
+    let host = without_scheme.split('/').next().unwrap_or("");
+    let host_only = host.split('@').next_back().unwrap_or(host);
+    host_only.eq_ignore_ascii_case(filter) || host_only.starts_with(&format!("{filter}:"))
+}
+
 async fn sync_git_repo(
     workspace: &Path,
     repo_url: &str,
     branch: &str,
+    git_auth: &GitAuthConfig,
     log_file: &mut fs::File,
     log_ch: &BuildLogChannel,
     cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(Option<String>, Option<String>), BuildStatus> {
     let git_dir = workspace.join(".git");
-    let envs = BTreeMap::new();
+    let mut envs = BTreeMap::new();
+    envs.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     let timeout = Duration::from_secs(300);
+
+    // Inject credentials via an ephemeral GIT_ASKPASS helper so secrets never enter logs, argv, or .git/config.
+    let mut askpass_path: Option<PathBuf> = None;
+    if git_auth_matches(git_auth, repo_url) {
+        let user = if git_auth.username.trim().is_empty() {
+            "oauth2"
+        } else {
+            git_auth.username.trim()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_path = std::env::temp_dir().join(format!("anvil-askpass-{}.sh", uuid::Uuid::new_v4()));
+            let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$ANVIL_GIT_USER\" ;;\n  *) printf '%s\\n' \"$ANVIL_GIT_PASS\" ;;\nesac\n";
+            if std::fs::write(&script_path, script).is_ok() {
+                let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+                envs.insert("GIT_ASKPASS".to_string(), script_path.to_string_lossy().into_owned());
+                envs.insert("ANVIL_GIT_USER".to_string(), user.to_string());
+                envs.insert("ANVIL_GIT_PASS".to_string(), git_auth.token.clone());
+                askpass_path = Some(script_path);
+            }
+        }
+    }
 
     let cmd = if git_dir.exists() {
         format!(
@@ -411,7 +451,11 @@ async fn sync_git_repo(
         format!("git clone --branch '{branch}' --depth 50 '{repo_url}' .")
     };
 
-    let code = run_shell_command(workspace, &cmd, &envs, timeout, log_file, log_ch, cancel_rx).await?;
+    let code = run_shell_command(workspace, &cmd, &envs, timeout, log_file, log_ch, cancel_rx).await;
+    if let Some(p) = askpass_path {
+        let _ = std::fs::remove_file(p);
+    }
+    let code = code?;
     if code != 0 {
         return Err(BuildStatus::Failed);
     }

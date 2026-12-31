@@ -164,6 +164,26 @@ pub struct BatchViewRequest {
     pub view_name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitAuthStatus {
+    pub host: String,
+    pub username: String,
+    pub has_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateGitAuthRequest {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub username: String,
+    /// Leave empty to keep existing stored token.
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub clear_token: bool,
+}
+
 fn default_notify_kind() -> NotifyChannelKind {
     NotifyChannelKind::Wechat
 }

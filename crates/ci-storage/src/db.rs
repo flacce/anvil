@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use ci_common::{AppError, AppResult, RbacRole, UserRole, WeChatConfig};
+use ci_common::{AppError, AppResult, GitAuthConfig, RbacRole, UserRole, WeChatConfig};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
 
@@ -237,6 +237,18 @@ impl Storage {
     pub async fn set_wechat_config(&self, cfg: &WeChatConfig) -> AppResult<()> {
         let raw = serde_json::to_string(cfg)?;
         self.set_meta("wechat_config", &raw).await
+    }
+
+    pub async fn get_git_auth_config(&self) -> AppResult<GitAuthConfig> {
+        match self.get_meta("git_auth_config").await? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+            None => Ok(GitAuthConfig::default()),
+        }
+    }
+
+    pub async fn set_git_auth_config(&self, cfg: &GitAuthConfig) -> AppResult<()> {
+        let raw = serde_json::to_string(cfg)?;
+        self.set_meta("git_auth_config", &raw).await
     }
 
     pub async fn seed_default_admin(

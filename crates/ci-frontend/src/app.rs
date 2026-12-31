@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ci_common::{
-    AuthResponse, Build, BuildStatus, CreateUserRequest, HealthResponse, ImportJenkinsRequest,
-    ImportJenkinsResponse, Job, JobKind, JobParam, JobSummary, LogEvent, LoginRequest,
-    NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshTarget,
-    TriggerBuildRequest, TriggerBuildResponse, UpdateUserRequest, UpsertJobRequest,
-    UpsertNotifyChannelRequest, UpsertSshTargetRequest, User, UserRole, WeChatConfig,
-    BatchViewRequest, ChangePasswordRequest,
+    AuthResponse, BatchViewRequest, Build, BuildStatus, ChangePasswordRequest, CreateUserRequest,
+    GitAuthStatus, HealthResponse, ImportJenkinsRequest, ImportJenkinsResponse, Job, JobKind,
+    JobParam, JobSummary, LogEvent, LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole,
+    RenameViewRequest, SshTarget, TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest,
+    UpdateUserRequest, UpsertJobRequest, UpsertNotifyChannelRequest, UpsertSshTargetRequest, User,
+    UserRole, WeChatConfig,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -177,6 +177,8 @@ struct AppCtx {
     users: RwSignal<Vec<User>>,
     roles: RwSignal<Vec<RbacRole>>,
     wechat_cfg: RwSignal<WeChatConfig>,
+    git_auth: RwSignal<GitAuthStatus>,
+    armed_build_job: RwSignal<Option<Uuid>>,
 
     // Job editor drawer
     job_drawer_open: RwSignal<bool>,
@@ -268,6 +270,12 @@ impl AppCtx {
             users: RwSignal::new(Vec::new()),
             roles: RwSignal::new(Vec::new()),
             wechat_cfg: RwSignal::new(WeChatConfig::default()),
+            git_auth: RwSignal::new(GitAuthStatus {
+                host: String::new(),
+                username: "oauth2".to_string(),
+                has_token: false,
+            }),
+            armed_build_job: RwSignal::new(None),
             job_drawer_open: RwSignal::new(false),
             job_draft: RwSignal::new(JobDraft::new_default("ops".to_string())),
             job_snapshot: RwSignal::new(String::new()),
@@ -455,10 +463,59 @@ impl AppCtx {
             if let Ok(cfg) = get_json::<WeChatConfig>("/api/admin/wechat", &tok).await {
                 self.wechat_cfg.set(cfg);
             }
+            if let Ok(ga) = get_json::<GitAuthStatus>("/api/admin/git-auth", &tok).await {
+                self.git_auth.set(ga);
+            }
             if let Ok(list) =
                 get_json::<Vec<NotifyChannel>>("/api/admin/notify-channels", &tok).await
             {
                 self.notify_channels.set(list);
+            }
+        });
+    }
+
+    fn arm_or_trigger_build(self, job: Job) {
+        let jid = job.id;
+        if self.armed_build_job.get_untracked() == Some(jid) {
+            self.armed_build_job.set(None);
+            self.trigger_direct(job);
+        } else {
+            self.armed_build_job.set(Some(jid));
+            gloo_timeout(4000, move || {
+                if self.armed_build_job.get_untracked() == Some(jid) {
+                    self.armed_build_job.set(None);
+                }
+            });
+        }
+    }
+
+    fn trigger_direct(self, job: Job) {
+        let req = TriggerBuildRequest::default();
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            match send_json::<_, TriggerBuildResponse>(
+                "POST",
+                &format!("/api/jobs/{}/build", job.id),
+                &tok,
+                &req,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    self.toast(
+                        format!("已触发 {} #{}", job.name, resp.build.build_number),
+                        "ok",
+                    );
+                    self.open_log(
+                        resp.build.id,
+                        Some(job.id),
+                        job.name,
+                        Some(resp.build.build_number),
+                        resp.build.status.as_str().to_string(),
+                    );
+                    self.refresh_core();
+                }
+                Err(e) => self.toast(e, "err"),
             }
         });
     }
@@ -1273,7 +1330,13 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                     <td class="mono xs">{last_dur}</td>
                                                     <td class="right">
                                                         <div class="row-actions">
-                                                            <button class="btn primary xs" disabled=!item.job.enabled on:click=move |_| ctx.open_trigger(j1.clone())>"构建"</button>
+                                                            {let j1_id = item.job.id; view! {
+                                                            <button
+                                                                class=move || if ctx.armed_build_job.get() == Some(j1_id) { "btn warn xs" } else { "btn primary xs" }
+                                                                disabled=!item.job.enabled
+                                                                on:click=move |_| ctx.arm_or_trigger_build(j1.clone())
+                                                            >{move || if ctx.armed_build_job.get() == Some(j1_id) { "确认构建?" } else { "构建" }}</button>
+                                                            }}
                                                             {let j_log_id = item.job.id; log_target.map(|bid| view! {
                                                                 <button class="btn ghost xs" on:click=move |_| ctx.open_log(bid, Some(j_log_id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
                                                             })}
@@ -1340,7 +1403,13 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                             <span class="mono">{last_dur}</span>
                                         </div>
                                         <div class="job-actions">
-                                            <button class="btn primary sm" disabled=!item.job.enabled on:click=move |_| ctx.open_trigger(j1.clone())>"立即构建"</button>
+                                            {let j1_id = item.job.id; view! {
+                                            <button
+                                                class=move || if ctx.armed_build_job.get() == Some(j1_id) { "btn warn sm" } else { "btn primary sm" }
+                                                disabled=!item.job.enabled
+                                                on:click=move |_| ctx.arm_or_trigger_build(j1.clone())
+                                            >{move || if ctx.armed_build_job.get() == Some(j1_id) { "确认构建?" } else { "立即构建" }}</button>
+                                            }}
                                             {log_target.map(|bid| view! {
                                                 <button class="btn ghost sm" on:click=move |_| ctx.open_log(bid, Some(j_log.id), j_log.name.clone(), log_num, log_st.clone())>"日志"</button>
                                             })}
@@ -1574,14 +1643,82 @@ fn UsersPage(ctx: AppCtx) -> impl IntoView {
 fn SettingsPage(ctx: AppCtx) -> impl IntoView {
     let import_path = RwSignal::new("/data/jenkins".to_string());
     let import_overwrite = RwSignal::new(false);
+    let git_token_input = RwSignal::new(String::new());
 
     view! {
         <section class="page">
             <div class="page-head">
-                <div><h2>"通知与导入"</h2><p class="muted">"管理多通知渠道（企业微信 / 通用 Webhook），每个任务可按需选择推送目标"</p></div>
+                <div><h2>"通知、凭据与导入"</h2><p class="muted">"配置 GitLab 访问令牌、多通知渠道（企微 / Webhook）及 Jenkins 任务导入"</p></div>
                 <div class="spacer"></div>
                 <button class="btn primary sm" on:click=move |_| { ctx.editing_channel.set(None); ctx.notify_modal_open.set(true); }>"+ 添加通知渠道"</button>
             </div>
+
+            <form class="panel form-pad" style="margin-bottom:14px" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                ev.prevent_default();
+                let ga = ctx.git_auth.get_untracked();
+                let req = UpdateGitAuthRequest {
+                    host: ga.host,
+                    username: ga.username,
+                    token: git_token_input.get_untracked(),
+                    clear_token: false,
+                };
+                let tok = ctx.token.get_untracked();
+                spawn_local(async move {
+                    match send_json::<_, GitAuthStatus>("PUT", "/api/admin/git-auth", &tok, &req).await {
+                        Ok(status) => {
+                            ctx.git_auth.set(status);
+                            git_token_input.set(String::new());
+                            ctx.toast("Git 凭据已保存（令牌已加密隔离，不写入日志）", "ok");
+                        }
+                        Err(e) => ctx.toast(e, "err"),
+                    }
+                });
+            }>
+                <div class="panel-head flush">
+                    <strong>"Git 凭据 / GitLab 令牌"</strong>
+                    <div class="spacer"></div>
+                    <span class=move || if ctx.git_auth.get().has_token { "status-pill success" } else { "status-pill disabled" }>
+                        {move || if ctx.git_auth.get().has_token { "已配置令牌" } else { "未配置令牌" }}
+                    </span>
+                </div>
+                <div class="form-grid three">
+                    <div class="field">
+                        <label>"GitLab 主机（可选，留空适用所有 HTTPS）"</label>
+                        <input placeholder="gitlab.example.com" prop:value=move || ctx.git_auth.get().host on:input=move |ev| ctx.git_auth.update(|g| g.host = event_target_value(&ev)) />
+                    </div>
+                    <div class="field">
+                        <label>"用户名（GitLab PAT 推荐填 oauth2）"</label>
+                        <input placeholder="oauth2" prop:value=move || ctx.git_auth.get().username on:input=move |ev| ctx.git_auth.update(|g| g.username = event_target_value(&ev)) />
+                    </div>
+                    <div class="field">
+                        <label>"Access Token / 密码（留空保持原值）"</label>
+                        <input type="password" placeholder="glpat-... 或密码" prop:value=move || git_token_input.get() on:input=move |ev| git_token_input.set(event_target_value(&ev)) />
+                    </div>
+                </div>
+                <div class="form-actions">
+                    <Show when=move || ctx.git_auth.get().has_token>
+                        <button type="button" class="btn danger sm" on:click=move |_| {
+                            ctx.confirm("清空 Git 令牌", "确认清空已保存的 GitLab 访问令牌？", "清空", true, move || {
+                                let ga = ctx.git_auth.get_untracked();
+                                let req = UpdateGitAuthRequest {
+                                    host: ga.host,
+                                    username: ga.username,
+                                    token: String::new(),
+                                    clear_token: true,
+                                };
+                                let tok = ctx.token.get_untracked();
+                                spawn_local(async move {
+                                    match send_json::<_, GitAuthStatus>("PUT", "/api/admin/git-auth", &tok, &req).await {
+                                        Ok(status) => { ctx.git_auth.set(status); ctx.toast("已清空 Git 令牌", "ok"); }
+                                        Err(e) => ctx.toast(e, "err"),
+                                    }
+                                });
+                            });
+                        }>"清空令牌"</button>
+                    </Show>
+                    <button type="submit" class="btn primary sm">"保存 Git 凭据"</button>
+                </div>
+            </form>
             <div class="panel" style="margin-bottom:14px">
                 <div class="panel-head"><strong>"通知渠道列表"</strong><span class="muted xs">"任务未指定渠道时自动使用已启用的默认渠道"</span></div>
                 <div class="table-wrap">
@@ -2016,7 +2153,7 @@ fn HistoryDrawer(ctx: AppCtx) -> impl IntoView {
                         <button class="btn primary sm" on:click=move |_| {
                             if let Some(j) = ctx.history_job.get_untracked() {
                                 ctx.history_open.set(false);
-                                ctx.open_trigger(j);
+                                ctx.trigger_direct(j);
                             }
                         }>"触发构建"</button>
                         <button type="button" class="icon-btn" on:click=move |_| ctx.history_open.set(false)>"✕"</button>
@@ -2131,7 +2268,7 @@ fn LogModal(ctx: AppCtx) -> impl IntoView {
                                         && let Some(item) = ctx.jobs.get_untracked().into_iter().find(|x| x.job.id == jid)
                                     {
                                         ctx.close_log();
-                                        ctx.open_trigger(item.job);
+                                        ctx.trigger_direct(item.job);
                                     }
                                 }>"重新构建"</button>
                             </Show>
