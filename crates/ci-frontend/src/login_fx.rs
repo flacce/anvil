@@ -141,6 +141,32 @@ pub fn cached_wave_path() -> &'static str {
     WAVE.get_or_init(seamless_wave_path).as_str()
 }
 
+/// Secondary phase-shifted harmonic wave creating a dual-ribbon aurora effect.
+pub fn cached_aurora_ribbon_path() -> &'static str {
+    static RIBBON: OnceLock<String> = OnceLock::new();
+    RIBBON
+        .get_or_init(|| {
+            let total_w = 640.0_f64;
+            let period = 320.0_f64;
+            let mid_y = 17.0_f64;
+            let steps = 96_usize;
+            let tau = std::f64::consts::TAU;
+            let mut path = String::with_capacity(1200);
+            for i in 0..=steps {
+                let x = (i as f64 / steps as f64) * total_w;
+                let theta = (x / period) * tau;
+                let y = mid_y + (theta + 1.3).cos() * 6.2 + (theta * 3.0 - 0.5).sin() * 2.6;
+                if i == 0 {
+                    path.push_str(&format!("M{x:.1} {y:.1}"));
+                } else {
+                    path.push_str(&format!(" L{x:.1} {y:.1}"));
+                }
+            }
+            path
+        })
+        .as_str()
+}
+
 /// Generates a seamless repeating SVG waveform path across viewBox="0 0 640 34".
 /// Exactly 2 full periods so CSS `translateX(-50%)` loops invisibly at 60/120Hz.
 pub fn seamless_wave_path() -> String {

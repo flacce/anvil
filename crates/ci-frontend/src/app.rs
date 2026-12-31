@@ -29,8 +29,8 @@ use crate::helpers::{
     short_repo_label, status_label, unique_views,
 };
 use crate::login_fx::{
-    AuthState, CadenceMeter, FIELD_H, FIELD_W, cached_wave_path, grain_data_url,
-    render_ambient_field,
+    AuthState, CadenceMeter, FIELD_H, FIELD_W, cached_aurora_ribbon_path, cached_wave_path,
+    grain_data_url, render_ambient_field,
 };
 
 #[derive(Clone)]
@@ -1510,19 +1510,81 @@ fn CockpitShell(ctx: AppCtx) -> impl IntoView {
                             <path d="M4 6h16M4 12h16M4 18h16"/>
                         </svg>
                     </button>
-                    <div class="search-box">
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
-                            <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
-                        </svg>
-                        <input
-                            id="global-search"
-                            type="text"
-                            placeholder="搜索任务名、分支、描述..."
-                            prop:value=move || ctx.search.get()
-                            on:input=move |ev| ctx.search.set(event_target_value(&ev))
-                        />
-                        <kbd>"Ctrl+K"</kbd>
-                    </div>
+                    <button
+                        type="button"
+                        class=move || {
+                            let active = ctx.health.get().map(|h| h.active_builds + h.queued_builds > 0).unwrap_or(false);
+                            if active { "topbar-aurora is-active" } else { "topbar-aurora" }
+                        }
+                        title="Anvil Aurora Telemetry — 点击返回流水线总览"
+                        on:click=move |_| ctx.page.set("pipelines".to_string())
+                    >
+                        <span class="aurora-orb" aria-hidden="true">
+                            <span class="aurora-orb-ring"></span>
+                            <span class="aurora-orb-core"></span>
+                        </span>
+                        <span class="aurora-wave-wrap" aria-hidden="true">
+                            <svg class="aurora-wave-svg primary" viewBox="0 0 640 34" preserveAspectRatio="none">
+                                <defs>
+                                    <linearGradient id="anvilAuroraGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                                        <stop offset="0%" style="stop-color:var(--accent)"/>
+                                        <stop offset="50%" style="stop-color:var(--accent-3)"/>
+                                        <stop offset="100%" style="stop-color:var(--accent-2)"/>
+                                    </linearGradient>
+                                </defs>
+                                <path d=cached_wave_path() stroke="url(#anvilAuroraGrad)" stroke-width="1.9" fill="none" stroke-linecap="round"/>
+                            </svg>
+                            <svg class="aurora-wave-svg secondary" viewBox="0 0 640 34" preserveAspectRatio="none">
+                                <path d=cached_aurora_ribbon_path() stroke="url(#anvilAuroraGrad)" stroke-width="1.3" fill="none" stroke-linecap="round"/>
+                            </svg>
+                        </span>
+                        <span class="aurora-telemetry">
+                            <span class="aurora-code mono">
+                                {move || {
+                                    let h = ctx.health.get();
+                                    let active = h.as_ref().map(|x| x.active_builds + x.queued_builds).unwrap_or(0);
+                                    let max_e = h.as_ref().map(|x| x.max_executors).unwrap_or(4);
+                                    let jobs = ctx.jobs.get();
+                                    let failed = jobs.iter().filter(|j| j.last_build.as_ref().map(|b| b.status == BuildStatus::Failed).unwrap_or(false)).count();
+                                    if active > 0 {
+                                        format!("FLOW {active}/{max_e}")
+                                    } else if failed > 0 {
+                                        format!("WARN {failed}")
+                                    } else {
+                                        format!("AURORA · {}", jobs.len())
+                                    }
+                                }}
+                            </span>
+                            <span class="aurora-spec" aria-hidden="true">
+                                {move || {
+                                    let jobs = ctx.jobs.get();
+                                    let total = jobs.len().max(1) as f64;
+                                    let mut ok = 0usize;
+                                    let mut run = 0usize;
+                                    let mut err = 0usize;
+                                    for j in &jobs {
+                                        match j.last_build.as_ref().map(|b| &b.status) {
+                                            Some(BuildStatus::Success) => ok += 1,
+                                            Some(BuildStatus::Running) | Some(BuildStatus::Queued) => run += 1,
+                                            Some(BuildStatus::Failed) => err += 1,
+                                            _ => {}
+                                        }
+                                    }
+                                    let idle = jobs.len().saturating_sub(ok + run + err);
+                                    let ok_w = format!("width:{:.1}%", ok as f64 * 100.0 / total);
+                                    let run_w = format!("width:{:.1}%", run as f64 * 100.0 / total);
+                                    let err_w = format!("width:{:.1}%", err as f64 * 100.0 / total);
+                                    let idle_w = format!("width:{:.1}%", idle as f64 * 100.0 / total);
+                                    view! {
+                                        <span class="aurora-spec-seg ok" style=ok_w></span>
+                                        <span class="aurora-spec-seg run" style=run_w></span>
+                                        <span class="aurora-spec-seg err" style=err_w></span>
+                                        <span class="aurora-spec-seg idle" style=idle_w></span>
+                                    }
+                                }}
+                            </span>
+                        </span>
+                    </button>
                     <div class="spacer"></div>
                     <span class="live-chip">
                         <span class="dot ok"></span>
@@ -1664,7 +1726,19 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                 <Show when=move || ctx.is_admin_reactive()>
                     <button class="btn ghost sm" on:click=move |_| ctx.open_views_drawer(None, String::new())>"管理视图"</button>
                 </Show>
-                <div class="spacer"></div>
+                <div class="search-box toolbar-search">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+                    </svg>
+                    <input
+                        id="global-search"
+                        type="text"
+                        placeholder="搜索任务名、分支、描述..."
+                        prop:value=move || ctx.search.get()
+                        on:input=move |ev| ctx.search.set(event_target_value(&ev))
+                    />
+                    <kbd>"Ctrl+K"</kbd>
+                </div>
                 <select
                     class="select-sm"
                     prop:value=move || ctx.status_filter.get()

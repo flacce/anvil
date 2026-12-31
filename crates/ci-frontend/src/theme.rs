@@ -500,6 +500,32 @@ mark.hl{background:var(--mark-hl-bg);color:var(--mark-hl-fg)}
 .cred-hint.warn{color:var(--warn-text);background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 28%,transparent)}
 .section-title{color:var(--accent-text)}
 .job-name-title,.job-title,.cred-val{color:var(--text)}
+.toolbar .toolbar-search{flex:1 1 220px;max-width:380px;min-width:170px;height:34px;margin-left:auto}
+.topbar-aurora{display:inline-flex;align-items:center;gap:12px;height:38px;padding:0 14px 0 8px;border-radius:999px;border:1px solid var(--border);background:color-mix(in srgb,var(--glass-card) 82%,transparent);color:var(--text);cursor:pointer;max-width:min(440px,46vw);overflow:hidden;position:relative;backdrop-filter:blur(12px) saturate(1.3);-webkit-backdrop-filter:blur(12px) saturate(1.3);box-shadow:inset 0 1px 0 var(--rim-light);transition:border-color 0.2s ease,box-shadow 0.2s ease,transform 0.16s ease}
+.topbar-aurora:hover{border-color:var(--accent-border);box-shadow:0 4px 18px var(--accent-bg),inset 0 1px 0 var(--rim-light);transform:translate3d(0,-1px,0)}
+.topbar-aurora:active{transform:scale(0.985)}
+.aurora-orb{position:relative;width:22px;height:22px;flex-shrink:0;display:grid;place-items:center}
+.aurora-orb-ring{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,var(--accent),var(--accent-3),var(--accent-2),var(--accent));-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 2.2px),#000 calc(100% - 1.5px));mask:radial-gradient(farthest-side,transparent calc(100% - 2.2px),#000 calc(100% - 1.5px));animation:aurora-spin 7.5s linear infinite;will-change:transform}
+.topbar-aurora.is-active .aurora-orb-ring{animation-duration:2.2s}
+.aurora-orb-core{width:7px;height:7px;border-radius:50%;background:radial-gradient(circle,var(--accent-text),var(--accent-3));box-shadow:0 0 10px var(--accent);animation:anvil-breathe 2.6s ease-in-out infinite}
+@keyframes aurora-spin{to{transform:rotate(360deg)}}
+.aurora-wave-wrap{position:relative;width:148px;height:24px;overflow:hidden;flex-shrink:1;min-width:72px;-webkit-mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent);mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent)}
+.aurora-wave-svg{position:absolute;top:0;left:0;width:200%;height:100%;display:block;will-change:transform}
+.aurora-wave-svg.primary{opacity:0.92;animation:auth-wave-drift 5.4s linear infinite}
+.aurora-wave-svg.secondary{opacity:0.46;animation:auth-wave-drift 8.2s linear infinite reverse}
+.topbar-aurora.is-active .aurora-wave-svg.primary{animation-duration:2.0s}
+.topbar-aurora.is-active .aurora-wave-svg.secondary{animation-duration:3.1s}
+.aurora-telemetry{display:flex;flex-direction:column;gap:4px;align-items:flex-end;flex-shrink:0}
+.aurora-code{font-size:10px;letter-spacing:0.12em;color:var(--accent-text);line-height:1;font-weight:600;white-space:nowrap}
+.aurora-spec{width:76px;height:4px;border-radius:999px;background:var(--track-bg);overflow:hidden;display:flex;position:relative}
+.aurora-spec::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,0.42),transparent);animation:anvil-shimmer 2.8s ease-in-out infinite;pointer-events:none}
+.aurora-spec-seg{height:100%;transition:width 0.35s ease}
+.aurora-spec-seg.ok{background:linear-gradient(90deg,var(--ok),var(--accent-2))}
+.aurora-spec-seg.run{background:linear-gradient(90deg,var(--accent),var(--accent-3))}
+.aurora-spec-seg.err{background:var(--err)}
+.aurora-spec-seg.idle{background:color-mix(in srgb,var(--muted) 35%,transparent)}
+@media (max-width:780px){.topbar-aurora{max-width:190px;padding-right:10px;gap:8px}.aurora-telemetry{display:none}.toolbar .toolbar-search{order:10;max-width:100%;flex-basis:100%;margin-left:0}}
+@media (prefers-reduced-motion:reduce){.aurora-orb-ring,.aurora-wave-svg,.aurora-spec::after{animation:none !important}}
 "#;
 
 const COMPONENT_CSS: &str = r#"
