@@ -1,4 +1,4 @@
-//! Compile-time embedded WebUI assets with Brotli/Gzip negotiation and ETag caching (mirrors `velvet-webui`).
+//! Compile-time embedded WebUI assets with Brotli negotiation and ETag caching (mirrors `velvet-webui`).
 
 use axum::body::Body;
 use axum::response::Response;
@@ -11,7 +11,6 @@ pub struct EmbeddedAsset {
     pub etag: &'static str,
     pub raw: &'static [u8],
     pub br: &'static [u8],
-    pub gz: &'static [u8],
 }
 
 include!(concat!(env!("OUT_DIR"), "/generated_assets.rs"));
@@ -67,8 +66,6 @@ pub fn serve_asset(path: &str, headers: &HeaderMap) -> Response {
 
     let (body, enc) = if ae.contains("br") && asset.br.len() < asset.raw.len() {
         (asset.br, Some("br"))
-    } else if ae.contains("gzip") && asset.gz.len() < asset.raw.len() {
-        (asset.gz, Some("gzip"))
     } else {
         (asset.raw, None)
     };

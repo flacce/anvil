@@ -1,11 +1,8 @@
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use brotli::enc::BrotliEncoderParams;
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use sha2::{Digest, Sha256};
 
 fn main() {
@@ -59,22 +56,13 @@ fn main() {
             brotli::BrotliCompress(&mut cursor, &mut br_buf, &params).expect("brotli compress");
         }
 
-        let mut gz_buf = Vec::new();
-        {
-            let mut encoder = GzEncoder::new(&mut gz_buf, Compression::default());
-            encoder.write_all(&raw).expect("gzip write");
-            encoder.finish().expect("gzip finish");
-        }
-
         let etag = format!("\"{}\"", hex::encode(Sha256::digest(&raw)));
         let content_type = guess_content_type(file_path);
 
         let raw_file = embedded_dir.join(format!("asset_{idx}.raw"));
         let br_file = embedded_dir.join(format!("asset_{idx}.br"));
-        let gz_file = embedded_dir.join(format!("asset_{idx}.gz"));
         fs::write(&raw_file, &raw).expect("write raw");
         fs::write(&br_file, &br_buf).expect("write br");
-        fs::write(&gz_file, &gz_buf).expect("write gz");
 
         generated.push_str(&format!(
             "    EmbeddedAsset {{\n\
@@ -83,11 +71,9 @@ fn main() {
              \x20       etag: {etag:?},\n\
              \x20       raw: include_bytes!({raw_path:?}),\n\
              \x20       br: include_bytes!({br_path:?}),\n\
-             \x20       gz: include_bytes!({gz_path:?}),\n\
              \x20   }},\n",
             raw_path = raw_file.to_string_lossy(),
             br_path = br_file.to_string_lossy(),
-            gz_path = gz_file.to_string_lossy(),
         ));
     }
 
