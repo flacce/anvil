@@ -164,9 +164,9 @@ pub fn seamless_wave_path() -> String {
     path
 }
 
-/// Renders a single deterministic 48x27 atmosphere texture onto the canvas.
-/// Called only on mount and state transitions — never in a timer loop.
-pub fn render_ambient_field(canvas: &HtmlCanvasElement, state: AuthState) {
+/// Renders a single deterministic 48x27 aurora atmosphere texture onto the canvas.
+/// Called only on mount, AuthState transitions, and theme toggles — never in a timer loop.
+pub fn render_ambient_field(canvas: &HtmlCanvasElement, state: AuthState, is_light: bool) {
     let Some(ctx) = canvas
         .get_context("2d")
         .ok()
@@ -194,37 +194,74 @@ pub fn render_ambient_field(canvas: &HtmlCanvasElement, state: AuthState) {
         let ny = y as f64 / h as f64;
         for x in 0..w {
             let nx = x as f64 / w as f64;
-            let n1 = fbm(nx * 2.8 + seed, ny * 2.2 - seed * 0.4);
-            let n2 = fbm(nx * 1.9 + n1 * 0.9 + 4.3, ny * 1.8 - n1 * 0.7);
+            let n1 = fbm(nx * 2.6 + seed, ny * 2.1 - seed * 0.4);
+            let n2 = fbm(nx * 1.85 + n1 * 0.95 + 4.3, ny * 1.75 - n1 * 0.65);
+            let n3 = fbm(nx * 1.4 - n2 * 0.6 + 8.1, ny * 1.6 + n1 * 0.5 + 2.4);
             let dx = nx - 0.52;
-            let dy = ny - 0.48;
-            let radial = (1.0 - (dx * dx + dy * dy) * 1.75).clamp(0.0, 1.0);
+            let dy = ny - 0.46;
+            let radial = (1.0 - (dx * dx + dy * dy) * 1.7).clamp(0.0, 1.0);
 
-            let (mut r, mut g, mut b) = if is_err {
-                (
-                    38.0 + n1 * 126.0 + radial * 54.0,
-                    10.0 + n2 * 24.0 + radial * 14.0,
-                    28.0 + n1 * 48.0 + n2 * 36.0,
-                )
-            } else if is_ok {
-                (
-                    8.0 + n1 * 14.0,
-                    36.0 + n1 * 96.0 + radial * 48.0,
-                    28.0 + n2 * 76.0 + radial * 30.0,
-                )
+            let (r, g, b) = if is_light {
+                // White Aurora: creamy pearl mist + ice cyan + delicate sakura pink glow.
+                let base = (247.0_f64, 243.0_f64, 244.0_f64);
+                let (c1, c2, c3) = if is_err {
+                    // Soft rose-coral blush on rejected auth.
+                    ((250.0, 198.0, 208.0), (244.0, 168.0, 186.0), (255.0, 234.0, 236.0))
+                } else if is_ok {
+                    // Luminous mint-ice sheen on verified auth.
+                    ((184.0, 239.0, 224.0), (176.0, 228.0, 242.0), (248.0, 250.0, 249.0))
+                } else {
+                    // Ice cyan + soft sakura pink + warm pearl cream highlight.
+                    ((158.0, 229.0, 244.0), (249.0, 198.0, 220.0), (255.0, 246.0, 238.0))
+                };
+                let w1 = (n1 * 0.85).clamp(0.0, 0.72);
+                let w2 = ((n2 * 0.78) + (1.0 - nx) * 0.16).clamp(0.0, 0.58);
+                let w3 = (n3 * 0.55 + radial * 0.25).clamp(0.0, 0.55);
+
+                let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+                let mut rr = mix(base.0, c1.0, w1);
+                let mut gg = mix(base.1, c1.1, w1);
+                let mut bb = mix(base.2, c1.2, w1);
+                rr = mix(rr, c2.0, w2 * 0.78);
+                gg = mix(gg, c2.1, w2 * 0.78);
+                bb = mix(bb, c2.2, w2 * 0.78);
+                rr = mix(rr, c3.0, w3 * 0.62);
+                gg = mix(gg, c3.1, w3 * 0.62);
+                bb = mix(bb, c3.2, w3 * 0.62);
+                (rr, gg, bb)
             } else {
-                (
-                    8.0 + n1 * 20.0 + radial * 22.0,
-                    14.0 + n1 * 62.0 + n2 * 56.0 + radial * 30.0,
-                    26.0 + n1 * 94.0 + n2 * 74.0 + radial * 38.0,
-                )
-            };
+                // Dark Aurora: deep space washed with ice blue, mint teal, and soft lavender.
+                let (mut rr, mut gg, mut bb) = if is_err {
+                    (
+                        38.0 + n1 * 126.0 + radial * 54.0,
+                        10.0 + n2 * 24.0 + radial * 14.0,
+                        32.0 + n1 * 48.0 + n2 * 38.0,
+                    )
+                } else if is_ok {
+                    (
+                        10.0 + n1 * 16.0,
+                        38.0 + n1 * 96.0 + radial * 48.0,
+                        34.0 + n2 * 78.0 + radial * 34.0,
+                    )
+                } else {
+                    // Ice blue (56,189,248) + mint teal (45,212,191) + soft lavender (167,139,250)
+                    let ice = (n1 * 0.72 + radial * 0.25).clamp(0.0, 1.0);
+                    let mint = (n2 * 0.66).clamp(0.0, 1.0);
+                    let lav = ((n3 * 0.78) + (1.0 - ny) * 0.14).clamp(0.0, 1.0);
+                    (
+                        8.0 + ice * 32.0 + mint * 18.0 + lav * 74.0,
+                        12.0 + ice * 72.0 + mint * 84.0 + lav * 42.0,
+                        24.0 + ice * 110.0 + mint * 66.0 + lav * 118.0,
+                    )
+                };
 
-            // Slight vignette edge darkening keeps the card focal point crisp.
-            let vig = 0.72 + radial * 0.28;
-            r *= vig;
-            g *= vig;
-            b *= vig;
+                // Slight vignette edge darkening keeps the card focal point crisp.
+                let vig = 0.74 + radial * 0.26;
+                rr *= vig;
+                gg *= vig;
+                bb *= vig;
+                (rr, gg, bb)
+            };
 
             let idx = (y * w + x) * 4;
             buf[idx] = r.clamp(0.0, 255.0) as u8;

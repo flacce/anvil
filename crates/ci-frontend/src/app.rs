@@ -1075,8 +1075,9 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
     // All continuous motion runs on the browser compositor via CSS keyframes.
     Effect::new(move |_| {
         let state = auth_state.get();
+        let is_light = ctx.theme.get() == "light";
         if let Some(canvas) = canvas_ref.get() {
-            render_ambient_field(&canvas, state);
+            render_ambient_field(&canvas, state, is_light);
         }
     });
 
@@ -1331,8 +1332,9 @@ fn CockpitShell(ctx: AppCtx) -> impl IntoView {
         } else {
             AuthState::Idle
         };
+        let is_light = ctx.theme.get() == "light";
         if let Some(canvas) = ambient_ref.get() {
-            render_ambient_field(&canvas, state);
+            render_ambient_field(&canvas, state, is_light);
         }
     });
 
