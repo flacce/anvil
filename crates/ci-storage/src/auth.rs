@@ -99,3 +99,28 @@ pub fn generate_hex_secret(bytes_len: usize) -> String {
     rand::rng().fill(&mut buf[..]);
     hex::encode(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_issue_and_verify_roundtrip() {
+        let svc = JwtService::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
+        let uid = Uuid::new_v4();
+        let token = svc
+            .issue(uid, "admin", UserRole::Admin, &["admin".to_string()])
+            .unwrap();
+        let claims = svc.verify(&token).unwrap();
+        assert_eq!(claims.sub, uid.to_string());
+        assert_eq!(claims.username, "admin");
+        assert_eq!(claims.role, UserRole::Admin);
+    }
+
+    #[test]
+    fn argon2_hash_and_verify_roundtrip() {
+        let h = hash_password("secret-123").unwrap();
+        assert!(verify_password("secret-123", &h));
+        assert!(!verify_password("wrong", &h));
+    }
+}
