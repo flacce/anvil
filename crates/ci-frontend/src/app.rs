@@ -18,16 +18,17 @@ use web_sys::{EventSource, HtmlElement, KeyboardEvent, MessageEvent};
 
 use crate::ansi::{ansi_to_html, classify_line, strip_ansi};
 use crate::api::{
-    copy_to_clipboard, download_text_file, encode_uri_component, get_json, get_text, local_get,
-    local_remove, local_set, origin, query_param, send_empty, send_json, send_json_detailed,
+    copy_to_clipboard, download_text_file, encode_uri_component, get_json, get_log_chunk,
+    get_text, local_get, local_remove, local_set, origin, query_param, send_empty, send_json,
+    send_json_detailed,
 };
 use crate::helpers::{
     build_status_str, count_pattern_matches, fmt_duration, fmt_rel_time, fmt_uptime,
     job_effective_status, job_kind_str, status_label, unique_views,
 };
 use crate::login_fx::{
-    AuthState, CadenceMeter, FIELD_H, FIELD_W, grain_data_url, render_ambient_field,
-    seamless_wave_path,
+    AuthState, CadenceMeter, FIELD_H, FIELD_W, cached_wave_path, grain_data_url,
+    render_ambient_field,
 };
 
 #[derive(Clone)]
@@ -42,6 +43,35 @@ struct LogLine {
     n: usize,
     raw: String,
     plain: String,
+    level: &'static str,
+    html: String,
+}
+
+impl LogLine {
+    fn from_raw(n: usize, raw: String) -> Self {
+        let plain = strip_ansi(&raw);
+        let level = classify_line(&plain);
+        let html = ansi_to_html(&raw, "");
+        Self {
+            n,
+            raw,
+            plain,
+            level,
+            html,
+        }
+    }
+}
+
+/// Reusable zero-timer GPU-composited waveform backed by a cached Rust SVG path.
+#[component]
+fn SignalWave(
+    #[prop(into)] class: Signal<String>,
+) -> impl IntoView {
+    view! {
+        <svg class=move || class.get() viewBox="0 0 640 34" preserveAspectRatio="none">
+            <path class="auth-wave-path" d=cached_wave_path()></path>
+        </svg>
+    }
 }
 
 #[derive(Clone)]
@@ -215,6 +245,11 @@ struct AppCtx {
     log_status: RwSignal<String>,
     log_meta: RwSignal<String>,
     log_lines: RwSignal<Vec<LogLine>>,
+    log_loading: RwSignal<bool>,
+    log_loading_more: RwSignal<bool>,
+    log_has_more: RwSignal<bool>,
+    log_total_lines: RwSignal<usize>,
+    log_start_line: RwSignal<usize>,
     log_search: RwSignal<String>,
     log_only_errors: RwSignal<bool>,
     log_autoscroll: RwSignal<bool>,
@@ -305,6 +340,11 @@ impl AppCtx {
             log_status: RwSignal::new(String::new()),
             log_meta: RwSignal::new(String::new()),
             log_lines: RwSignal::new(Vec::new()),
+            log_loading: RwSignal::new(false),
+            log_loading_more: RwSignal::new(false),
+            log_has_more: RwSignal::new(false),
+            log_total_lines: RwSignal::new(0),
+            log_start_line: RwSignal::new(1),
             log_search: RwSignal::new(String::new()),
             log_only_errors: RwSignal::new(false),
             log_autoscroll: RwSignal::new(true),
@@ -614,6 +654,98 @@ impl AppCtx {
         self.trigger_job.set(Some(job));
     }
 
+    fn load_log_tail(self, build_id: Uuid, tail: usize) {
+        let tok = self.token.get_untracked();
+        self.log_loading.set(true);
+        spawn_local(async move {
+            match get_log_chunk(&format!("/api/builds/{build_id}/log?tail={tail}"), &tok).await {
+                Ok(chunk) => {
+                    if self.log_build_id.get_untracked() != Some(build_id) {
+                        return;
+                    }
+                    let start = chunk.start_line.max(1);
+                    let lines: Vec<LogLine> = if chunk.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        chunk
+                            .text
+                            .lines()
+                            .enumerate()
+                            .map(|(i, l)| LogLine::from_raw(start + i, l.to_string()))
+                            .collect()
+                    };
+                    self.log_total_lines.set(chunk.total_lines.max(lines.len()));
+                    self.log_start_line.set(start);
+                    self.log_has_more.set(chunk.has_more);
+                    self.log_lines.set(lines);
+                    if self.log_autoscroll.get_untracked() {
+                        scroll_log_bottom();
+                    }
+                }
+                Err(e) => self.toast(format!("加载日志失败: {e}"), "err"),
+            }
+            if self.log_build_id.get_untracked() == Some(build_id) {
+                self.log_loading.set(false);
+            }
+        });
+    }
+
+    fn load_older_log(self, load_all: bool) {
+        let Some(build_id) = self.log_build_id.get_untracked() else {
+            return;
+        };
+        if self.log_loading_more.get_untracked() || !self.log_has_more.get_untracked() {
+            return;
+        }
+        let before = self.log_start_line.get_untracked();
+        if before <= 1 {
+            self.log_has_more.set(false);
+            return;
+        }
+        let limit = if load_all { 5000 } else { 500 };
+        let tok = self.token.get_untracked();
+        self.log_loading_more.set(true);
+        spawn_local(async move {
+            match get_log_chunk(
+                &format!("/api/builds/{build_id}/log?before={before}&limit={limit}"),
+                &tok,
+            )
+            .await
+            {
+                Ok(chunk) => {
+                    if self.log_build_id.get_untracked() != Some(build_id) {
+                        return;
+                    }
+                    let start = chunk.start_line.max(1);
+                    let older: Vec<LogLine> = if chunk.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        chunk
+                            .text
+                            .lines()
+                            .enumerate()
+                            .map(|(i, l)| LogLine::from_raw(start + i, l.to_string()))
+                            .collect()
+                    };
+                    self.log_total_lines.set(chunk.total_lines);
+                    self.log_start_line.set(start);
+                    self.log_has_more.set(chunk.has_more);
+                    if !older.is_empty() {
+                        self.log_lines.update(|cur| {
+                            let mut merged = older;
+                            merged.append(cur);
+                            *cur = merged;
+                        });
+                    }
+                }
+                Err(e) => self.toast(format!("加载更早日志失败: {e}"), "err"),
+            }
+            if self.log_build_id.get_untracked() == Some(build_id) {
+                self.log_loading_more.set(false);
+            }
+        });
+    }
+
     fn open_log(
         self,
         build_id: Uuid,
@@ -623,6 +755,7 @@ impl AppCtx {
         status: String,
     ) {
         close_log_es();
+        let is_live = matches!(status.as_str(), "running" | "queued");
         self.log_build_id.set(Some(build_id));
         self.log_job_id.set(job_id);
         self.log_job_name.set(job_name);
@@ -630,6 +763,11 @@ impl AppCtx {
         self.log_status.set(status);
         self.log_meta.set(String::new());
         self.log_lines.set(Vec::new());
+        self.log_has_more.set(false);
+        self.log_total_lines.set(0);
+        self.log_start_line.set(1);
+        self.log_loading.set(true);
+        self.log_loading_more.set(false);
         self.log_open.set(true);
 
         let tok = self.token.get_untracked();
@@ -657,6 +795,12 @@ impl AppCtx {
             }
         });
 
+        // Completed builds load only the tail chunk immediately (no unnecessary SSE stream).
+        if !is_live {
+            self.load_log_tail(build_id, 400);
+            return;
+        }
+
         let url = format!(
             "/api/builds/{build_id}/events?token={}",
             encode_uri_component(&self.token.get_untracked())
@@ -672,16 +816,12 @@ impl AppCtx {
                 let Ok(parsed) = serde_json::from_str::<LogEvent>(&raw_data) else {
                     return;
                 };
+                self.log_loading.set(false);
                 match parsed {
                     LogEvent::Line { seq, text } => {
-                        let plain = strip_ansi(&text);
-                        self.log_lines.update(|lines| {
-                            lines.push(LogLine {
-                                n: seq + 1,
-                                raw: text,
-                                plain,
-                            });
-                        });
+                        let line = LogLine::from_raw(seq + 1, text);
+                        self.log_lines.update(|lines| lines.push(line));
+                        self.log_total_lines.update(|n| *n = (*n).max(seq + 1));
                         if self.log_autoscroll.get_untracked() {
                             scroll_log_bottom();
                         }
@@ -705,32 +845,20 @@ impl AppCtx {
             es.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
             on_msg.forget();
 
-            let tok_err = self.token.get_untracked();
             let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
                 close_log_es();
                 if self.log_lines.get_untracked().is_empty() {
-                    let t = tok_err.clone();
-                    spawn_local(async move {
-                        if let Ok(txt) = get_text(&format!("/api/builds/{build_id}/log"), &t).await
-                        {
-                            let lines: Vec<LogLine> = txt
-                                .lines()
-                                .enumerate()
-                                .map(|(i, l)| LogLine {
-                                    n: i + 1,
-                                    raw: l.to_string(),
-                                    plain: strip_ansi(l),
-                                })
-                                .collect();
-                            self.log_lines.set(lines);
-                        }
-                    });
+                    self.load_log_tail(build_id, 400);
+                } else {
+                    self.log_loading.set(false);
                 }
             });
             es.set_onerror(Some(on_err.as_ref().unchecked_ref()));
             on_err.forget();
 
             ACTIVE_ES.with(|slot| *slot.borrow_mut() = Some(es));
+        } else {
+            self.load_log_tail(build_id, 400);
         }
     }
 
@@ -870,7 +998,6 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
     let password = RwSignal::new(String::new());
     let err_msg = RwSignal::new(String::new());
     let auth_state = RwSignal::new(AuthState::Idle);
-    let wave_d = seamless_wave_path();
 
     let shell_ref = NodeRef::<leptos::html::Div>::new();
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -1075,13 +1202,7 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
                     <div class="auth-wave-wrap" aria-hidden="true">
                         <div class="auth-wave-baseline-line"></div>
                         <div class="auth-wave-scale">
-                            <svg
-                                class=move || auth_state.get().wave_class()
-                                viewBox="0 0 640 34"
-                                preserveAspectRatio="none"
-                            >
-                                <path class="auth-wave-path" d=wave_d></path>
-                            </svg>
+                            <SignalWave class=Signal::derive(move || auth_state.get().wave_class().to_string()) />
                         </div>
                     </div>
                 </div>
@@ -1176,6 +1297,11 @@ fn CockpitShell(ctx: AppCtx) -> impl IntoView {
                                     .unwrap_or_else(|| "队列 0 · 运行中 0".to_string())
                             }}
                         </div>
+                        <Show when=move || ctx.health.get().map(|h| h.active_builds > 0).unwrap_or(false)>
+                            <div class="fx-wave-mini" aria-hidden="true">
+                                <SignalWave class=Signal::derive(|| "auth-wave verifying".to_string()) />
+                            </div>
+                        </Show>
                     </div>
 
                     <Show when=move || ctx.is_admin_reactive()>
@@ -2714,15 +2840,20 @@ fn LogModal(ctx: AppCtx) -> impl IntoView {
                         <span class="muted xs mono">
                             {move || {
                                 let all = ctx.log_lines.get();
+                                let total = ctx.log_total_lines.get().max(all.len());
                                 let q = ctx.log_search.get();
                                 let ql = q.trim().to_ascii_lowercase();
                                 let only_err = ctx.log_only_errors.get();
                                 if ql.is_empty() && !only_err {
-                                    format!("{} 行", all.len())
+                                    if total > all.len() {
+                                        format!("已加载 {} / {total} 行", all.len())
+                                    } else {
+                                        format!("{} 行", all.len())
+                                    }
                                 } else {
                                     let n = all.iter().filter(|l| {
                                         if !ql.is_empty() && !l.plain.to_ascii_lowercase().contains(&ql) { return false; }
-                                        if only_err && classify_line(&l.plain) != "is-error" { return false; }
+                                        if only_err && l.level != "is-error" { return false; }
                                         true
                                     }).count();
                                     format!("显示 {n} / {} 行", all.len())
@@ -2733,33 +2864,70 @@ fn LogModal(ctx: AppCtx) -> impl IntoView {
                             let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
                             spawn_local(async move {
                                 match copy_to_clipboard(&text).await {
-                                    Ok(()) => ctx.toast("日志已复制", "ok"),
+                                    Ok(()) => ctx.toast("已复制当前加载的日志", "ok"),
                                     Err(e) => ctx.toast(e, "err"),
                                 }
                             });
                         }>"复制"</button>
                         <button class="btn ghost xs" on:click=move |_| {
-                            let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
                             let name = format!("{}-{}.log", ctx.log_job_name.get_untracked(), ctx.log_build_num.get_untracked().unwrap_or(0));
-                            download_text_file(&name, &text);
+                            if ctx.log_has_more.get_untracked()
+                                && let Some(bid) = ctx.log_build_id.get_untracked()
+                            {
+                                let tok = ctx.token.get_untracked();
+                                spawn_local(async move {
+                                    match get_text(&format!("/api/builds/{bid}/log"), &tok).await {
+                                        Ok(raw) => download_text_file(&name, &strip_ansi(&raw)),
+                                        Err(e) => ctx.toast(format!("下载完整日志失败: {e}"), "err"),
+                                    }
+                                });
+                            } else {
+                                let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
+                                download_text_file(&name, &text);
+                            }
                         }>"下载 .log"</button>
                     </div>
+                    <Show when=move || ctx.log_loading.get() || matches!(ctx.log_status.get().as_str(), "running" | "queued")>
+                        <div class="fx-wave-bar" aria-hidden="true">
+                            <SignalWave class=Signal::derive(|| "auth-wave verifying".to_string()) />
+                        </div>
+                    </Show>
                     <div id="log-output" class="terminal-wrap">
+                        <Show when=move || ctx.log_has_more.get()>
+                            <div class="log-more-bar">
+                                <span class="muted xs mono">
+                                    {move || format!("前面还有 {} 行未加载（当前自第 {} 行起）", ctx.log_start_line.get().saturating_sub(1), ctx.log_start_line.get())}
+                                </span>
+                                <div class="spacer"></div>
+                                <button class="btn ghost xs" disabled=move || ctx.log_loading_more.get() on:click=move |_| ctx.load_older_log(false)>
+                                    {move || if ctx.log_loading_more.get() { "加载中…" } else { "↑ 加载更早 500 行" }}
+                                </button>
+                                <button class="btn ghost xs" disabled=move || ctx.log_loading_more.get() on:click=move |_| ctx.load_older_log(true)>"加载全部"</button>
+                            </div>
+                        </Show>
                         {move || {
+                            if ctx.log_loading.get() && ctx.log_lines.get().is_empty() {
+                                return view! { <div class="log-empty">"正在加载日志…"</div> }.into_any();
+                            }
                             let q = ctx.log_search.get();
                             let ql = q.trim().to_ascii_lowercase();
                             let only_err = ctx.log_only_errors.get();
+                            let has_q = !ql.is_empty();
                             let matched: Vec<_> = ctx.log_lines.get().into_iter().filter(|l| {
-                                if !ql.is_empty() && !l.plain.to_ascii_lowercase().contains(&ql) { return false; }
-                                if only_err && classify_line(&l.plain) != "is-error" { return false; }
+                                if has_q && !l.plain.to_ascii_lowercase().contains(&ql) { return false; }
+                                if only_err && l.level != "is-error" { return false; }
                                 true
                             }).collect();
                             if matched.is_empty() {
                                 return view! { <div class="log-empty">"暂无匹配日志输出"</div> }.into_any();
                             }
                             matched.into_iter().map(|l| {
-                                let cls = format!("log-line {}", classify_line(&l.plain));
-                                let html = ansi_to_html(&l.raw, &q);
+                                let cls = format!("log-line {}", l.level);
+                                let html = if has_q {
+                                    ansi_to_html(&l.raw, &q)
+                                } else {
+                                    l.html
+                                };
                                 view! { <div class=cls><span class="log-ln">{l.n}</span><span class="log-txt" inner_html=html></span></div> }
                             }).collect_view().into_any()
                         }}

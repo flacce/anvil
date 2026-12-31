@@ -134,6 +134,13 @@ impl CadenceMeter {
     }
 }
 
+/// Cached seamless repeating SVG waveform path across viewBox="0 0 640 34".
+/// Computed once in Rust and shared across login, live executor, and log views.
+pub fn cached_wave_path() -> &'static str {
+    static WAVE: OnceLock<String> = OnceLock::new();
+    WAVE.get_or_init(seamless_wave_path).as_str()
+}
+
 /// Generates a seamless repeating SVG waveform path across viewBox="0 0 640 34".
 /// Exactly 2 full periods so CSS `translateX(-50%)` loops invisibly at 60/120Hz.
 pub fn seamless_wave_path() -> String {

@@ -112,6 +112,46 @@ pub async fn get_text(path: &str, token: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Clone)]
+pub struct LogChunk {
+    pub text: String,
+    pub total_lines: usize,
+    pub start_line: usize,
+    pub has_more: bool,
+}
+
+pub async fn get_log_chunk(path: &str, token: &str) -> Result<LogChunk, String> {
+    let mut req = Request::get(path);
+    if !token.is_empty() {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req.send().await.map_err(|e| format!("网络请求失败: {e}"))?;
+    let status = resp.status();
+    let headers = resp.headers();
+    let total_lines = headers
+        .get("x-anvil-total-lines")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let start_line = headers
+        .get("x-anvil-start-line")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
+    let has_more = headers
+        .get("x-anvil-has-more")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let text = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(parse_err_text(status, &text));
+    }
+    Ok(LogChunk {
+        text,
+        total_lines,
+        start_line,
+        has_more,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: Option<u16>,
     pub message: String,

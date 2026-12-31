@@ -319,11 +319,22 @@ async fn cancel_build(
     Ok(Json(serde_json::json!({ "cancelled": cancelled })))
 }
 
+#[derive(Debug, Deserialize)]
+struct BuildLogQuery {
+    tail: Option<usize>,
+    before: Option<usize>,
+    limit: Option<usize>,
+}
+
 async fn get_build_log(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     AxumPath(id): AxumPath<Uuid>,
-) -> ApiResult<String> {
+    Query(query): Query<BuildLogQuery>,
+) -> ApiResult<Response> {
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     let build = state
         .storage
         .get_build(id)
@@ -332,10 +343,79 @@ async fn get_build_log(
     if !state.can_view_job(&claims, &build.job_name).await {
         return Err(ApiError(AppError::Forbidden("无权查看该构建日志".into())));
     }
-    let content = tokio::fs::read_to_string(&build.log_path)
-        .await
-        .unwrap_or_default();
-    Ok(content)
+
+    // No pagination query => return the full log (used by direct download).
+    if query.tail.is_none() && query.before.is_none() {
+        let content = tokio::fs::read_to_string(&build.log_path)
+            .await
+            .unwrap_or_default();
+        return Ok((StatusCode::OK, [("content-type", "text/plain; charset=utf-8")], content).into_response());
+    }
+
+    let file = match tokio::fs::File::open(&build.log_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return Ok((
+                StatusCode::OK,
+                [
+                    ("content-type", "text/plain; charset=utf-8".to_string()),
+                    ("x-anvil-total-lines", "0".to_string()),
+                    ("x-anvil-start-line", "1".to_string()),
+                    ("x-anvil-end-line", "0".to_string()),
+                    ("x-anvil-has-more", "false".to_string()),
+                ],
+                String::new(),
+            )
+                .into_response());
+        }
+    };
+
+    let cap = query
+        .tail
+        .or(query.limit)
+        .unwrap_or(400)
+        .clamp(1, 5000);
+    let before = query.before.filter(|b| *b > 0);
+
+    let mut lines = BufReader::new(file).lines();
+    let mut ring: VecDeque<(usize, String)> = VecDeque::with_capacity(cap + 1);
+    let mut total: usize = 0;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        total += 1;
+        let in_window = match before {
+            Some(b) => total < b,
+            None => true,
+        };
+        if in_window {
+            if ring.len() >= cap {
+                ring.pop_front();
+            }
+            ring.push_back((total, line));
+        }
+    }
+
+    let start_line = ring.front().map(|(n, _)| *n).unwrap_or(1);
+    let end_line = ring.back().map(|(n, _)| *n).unwrap_or(0);
+    let has_more = !ring.is_empty() && start_line > 1;
+    let body = ring
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok((
+        StatusCode::OK,
+        [
+            ("content-type", "text/plain; charset=utf-8".to_string()),
+            ("x-anvil-total-lines", total.to_string()),
+            ("x-anvil-start-line", start_line.to_string()),
+            ("x-anvil-end-line", end_line.to_string()),
+            ("x-anvil-has-more", has_more.to_string()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn build_log_sse(
