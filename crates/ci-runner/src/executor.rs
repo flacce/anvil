@@ -575,27 +575,161 @@ async fn test_ssh_target(
     log_file: &mut fs::File,
     log_ch: &BuildLogChannel,
 ) -> AppResult<()> {
+    let detail = verify_ssh_tcp(&target.host, target.port).await?;
+    let _ = write_log(
+        log_file,
+        log_ch,
+        format!("\x1b[36m[ssh]\x1b[0m TCP reachable ({detail})"),
+    )
+    .await;
+    Ok(())
+}
+
+async fn verify_ssh_tcp(host: &str, port: u16) -> AppResult<String> {
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| AppError::Runner(format!("连接 {addr} 超时（4s）")))?
+    .map_err(|e| AppError::Runner(format!("无法连接 {addr}: {e}")))?;
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| addr);
+    drop(stream);
+    Ok(peer)
+}
+
+/// Validates SSH target credentials via TCP probe + OpenSSH login check.
+/// Secrets are written only to ephemeral `0600`/`0700` temp files and removed immediately.
+pub async fn verify_ssh_credentials(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth_type: ci_common::SshAuthType,
+    password: Option<&str>,
+    private_key: Option<&str>,
+    key_passphrase: Option<&str>,
+    legacy_key_path: Option<&str>,
+) -> AppResult<String> {
+    let peer = verify_ssh_tcp(host, port).await?;
+    let tmp_dir = std::env::temp_dir().join(format!("anvil-ssh-{}", Uuid::new_v4()));
+    let _ = fs::create_dir_all(&tmp_dir).await;
+
     let mut cmd = Command::new("ssh");
     cmd.arg("-o")
-        .arg("BatchMode=yes")
+        .arg("ConnectTimeout=6")
         .arg("-o")
-        .arg("ConnectTimeout=5")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("NumberOfPasswordPrompts=1")
+        .arg("-o")
+        .arg("ServerAliveInterval=3")
         .arg("-p")
-        .arg(target.port.to_string());
-    if let Some(ref key) = target.key_path.as_deref().filter(|k| !k.trim().is_empty()) {
-        cmd.arg("-i").arg(key);
+        .arg(port.to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    match auth_type {
+        ci_common::SshAuthType::PrivateKey => {
+            if let Some(pk) = private_key.map(str::trim).filter(|s| !s.is_empty()) {
+                let key_file = tmp_dir.join("id_key");
+                let mut content = pk.replace("\r\n", "\n");
+                if !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                fs::write(&key_file, content.as_bytes())
+                    .await
+                    .map_err(|e| AppError::Runner(format!("写入临时私钥失败: {e}")))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
+                }
+                cmd.arg("-i").arg(&key_file);
+                if let Some(pp) = key_passphrase.filter(|s| !s.is_empty()) {
+                    let ask = write_askpass_script(&tmp_dir).await?;
+                    cmd.env("SSH_ASKPASS", &ask)
+                        .env("SSH_ASKPASS_REQUIRE", "force")
+                        .env("DISPLAY", "anvil:0")
+                        .env("ANVIL_SSH_SECRET_VAL", pp);
+                } else {
+                    cmd.arg("-o").arg("BatchMode=yes");
+                }
+            } else if let Some(path) = legacy_key_path.filter(|s| !s.trim().is_empty()) {
+                cmd.arg("-i").arg(path).arg("-o").arg("BatchMode=yes");
+            } else {
+                let _ = fs::remove_dir_all(&tmp_dir).await;
+                return Err(AppError::BadRequest("请提供 SSH 私钥".into()));
+            }
+        }
+        ci_common::SshAuthType::Password => {
+            let Some(pw) = password.filter(|s| !s.is_empty()) else {
+                let _ = fs::remove_dir_all(&tmp_dir).await;
+                return Err(AppError::BadRequest("请提供 SSH 登录密码".into()));
+            };
+            let ask = write_askpass_script(&tmp_dir).await?;
+            cmd.arg("-o")
+                .arg("PubkeyAuthentication=no")
+                .arg("-o")
+                .arg("PreferredAuthentications=password,keyboard-interactive")
+                .env("SSH_ASKPASS", &ask)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", "anvil:0")
+                .env("ANVIL_SSH_SECRET_VAL", pw);
+        }
     }
-    cmd.arg(format!("{}@{}", target.username, target.host))
-        .arg("true");
-    let status = cmd
-        .status()
+
+    cmd.arg(format!("{username}@{host}"))
+        .arg("echo anvil_ssh_ok");
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await;
+    let _ = fs::remove_dir_all(&tmp_dir).await;
+
+    let output = out
+        .map_err(|_| AppError::Runner(format!("SSH 握手或认证超时（{host}:{port}）")))?
+        .map_err(|e| AppError::Runner(format!("调用 ssh 命令失败: {e}")))?;
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.contains("anvil_ssh_ok") {
+            return Ok(format!("SSH 登录认证成功（{peer}）"));
+        }
+        return Ok(format!("SSH 连通（{peer}）"));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let msg = if stderr.is_empty() {
+        format!("exit code {:?}", output.status.code())
+    } else {
+        stderr
+    };
+    Err(AppError::Runner(format!("SSH 认证失败: {msg}")))
+}
+
+async fn write_askpass_script(tmp_dir: &std::path::Path) -> AppResult<std::path::PathBuf> {
+    let ask = tmp_dir.join("askpass.sh");
+    let body = "#!/bin/sh\nprintf '%s\\n' \"$ANVIL_SSH_SECRET_VAL\"\n";
+    fs::write(&ask, body.as_bytes())
         .await
-        .map_err(|e| AppError::Runner(format!("ssh exec failed: {e}")))?;
-    if !status.success() {
-        return Err(AppError::Runner("ssh target connectivity check failed".into()));
+        .map_err(|e| AppError::Runner(format!("创建 SSH_ASKPASS 辅助脚本失败: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ask, std::fs::Permissions::from_mode(0o700));
     }
-    let _ = write_log(log_file, log_ch, "\x1b[36m[ssh]\x1b[0m Target reachable").await;
-    Ok(())
+    Ok(ask)
 }
 
 pub fn sanitize_dir_name(name: &str) -> String {

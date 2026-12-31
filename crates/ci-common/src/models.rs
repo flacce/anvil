@@ -190,6 +190,30 @@ pub struct Build {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthType {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
+impl SshAuthType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::PrivateKey => "private_key",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "private_key" => Self::PrivateKey,
+            _ => Self::Password,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshTarget {
     pub id: Uuid,
@@ -197,7 +221,16 @@ pub struct SshTarget {
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// Optional local private key path (secrets are never stored in plaintext responses).
+    #[serde(default)]
+    pub auth_type: SshAuthType,
+    /// Whether an encrypted credential (password or private key) is stored.
+    #[serde(default)]
+    pub has_secret: bool,
+    /// Non-sensitive display hint (never contains plaintext secrets).
+    #[serde(default)]
+    pub secret_hint: String,
+    /// Legacy optional local private key path (retained only for old DB rows).
+    #[serde(default)]
     pub key_path: Option<String>,
     pub remote_dir: String,
     pub created_at: DateTime<Utc>,

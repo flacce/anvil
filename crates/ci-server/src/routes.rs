@@ -15,7 +15,7 @@ use ci_common::{
     GitLabWebhookPayload, HealthResponse, ImportJenkinsRequest,
     JobSummary, LogEvent, LoginRequest, RbacRole, RenameViewRequest, TriggerBuildRequest,
     TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest, UpsertJobRequest,
-    UpsertNotifyChannelRequest, UpsertSshTargetRequest, WeChatConfig,
+    UpsertNotifyChannelRequest, UpsertSshTargetRequest, VerifySshTargetResponse, WeChatConfig,
     extract_git_https_host, git_auth_matches_host, normalize_git_host,
 };
 use ci_runner::{import_jenkins_home, send_test_notification};
@@ -51,6 +51,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/users/{id}", put(update_user).delete(delete_user))
         .route("/admin/roles", get(list_roles).put(upsert_role))
         .route("/admin/ssh-targets", get(list_ssh_targets).post(create_ssh_target))
+        .route("/admin/ssh-targets/verify", post(verify_ssh_target_draft))
+        .route("/admin/ssh-targets/{id}/verify", post(verify_ssh_target_saved))
         .route("/admin/ssh-targets/{id}", delete(delete_ssh_target))
         .route("/admin/wechat", get(get_wechat).put(set_wechat))
         .route("/git-auth/summary", get(get_git_auth_summary))
@@ -658,6 +660,71 @@ async fn create_ssh_target(
         StatusCode::CREATED,
         Json(state.storage.create_ssh_target(&req).await?),
     ))
+}
+
+async fn verify_ssh_target_draft(
+    AuthUser(claims): AuthUser,
+    Json(req): Json<UpsertSshTargetRequest>,
+) -> ApiResult<Json<VerifySshTargetResponse>> {
+    require_admin(&claims)?;
+    ci_storage::repos::ssh_targets::validate_ssh_request(&req, true)?;
+    match ci_runner::executor::verify_ssh_credentials(
+        req.host.trim(),
+        req.port,
+        req.username.trim(),
+        req.auth_type,
+        req.password.as_deref(),
+        req.private_key.as_deref(),
+        req.key_passphrase.as_deref(),
+        req.key_path.as_deref(),
+    )
+    .await
+    {
+        Ok(detail) => Ok(Json(VerifySshTargetResponse {
+            ok: true,
+            message: "校验通过".into(),
+            detail: Some(detail),
+        })),
+        Err(e) => Ok(Json(VerifySshTargetResponse {
+            ok: false,
+            message: "校验失败".into(),
+            detail: Some(e.to_string()),
+        })),
+    }
+}
+
+async fn verify_ssh_target_saved(
+    State(state): State<AppState>,
+    AuthUser(claims): AuthUser,
+    AxumPath(id): AxumPath<Uuid>,
+) -> ApiResult<Json<VerifySshTargetResponse>> {
+    require_admin(&claims)?;
+    let Some((target, secret)) = state.storage.get_ssh_target_with_secret(id).await? else {
+        return Err(ci_common::AppError::NotFound("SSH 目标不存在".into()).into());
+    };
+    match ci_runner::executor::verify_ssh_credentials(
+        &target.host,
+        target.port,
+        &target.username,
+        secret.auth_type,
+        secret.password.as_deref(),
+        secret.private_key.as_deref(),
+        secret.key_passphrase.as_deref(),
+        secret.key_path.as_deref(),
+    )
+    .await
+    {
+        Ok(detail) => Ok(Json(VerifySshTargetResponse {
+            ok: true,
+            message: "校验通过".into(),
+            detail: Some(detail),
+        })),
+        Err(e) => Ok(Json(VerifySshTargetResponse {
+            ok: false,
+            message: "校验失败".into(),
+            detail: Some(e.to_string()),
+        })),
+    }
 }
 
 async fn delete_ssh_target(

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::models::{Build, JobKind, JobParam, NotifyChannelKind, UserRole};
+use crate::models::{Build, JobKind, JobParam, NotifyChannelKind, SshAuthType, UserRole};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
@@ -94,9 +94,30 @@ pub struct UpsertSshTargetRequest {
     pub port: u16,
     #[serde(default = "default_ssh_user")]
     pub username: String,
+    #[serde(default)]
+    pub auth_type: SshAuthType,
+    /// Direct SSH password (encrypted at rest; never returned in API responses).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Direct OpenSSH / PEM private key (encrypted at rest; never returned).
+    #[serde(default)]
+    pub private_key: Option<String>,
+    /// Optional passphrase for encrypted private key (encrypted at rest).
+    #[serde(default)]
+    pub key_passphrase: Option<String>,
+    /// Legacy optional path kept only for backward compatibility.
+    #[serde(default)]
     pub key_path: Option<String>,
     #[serde(default)]
     pub remote_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifySshTargetResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

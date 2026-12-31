@@ -50,6 +50,7 @@ cargo build --release --bin anvil
 | `ANVIL_ADMIN_USER` | `admin` | Initial admin username seeded on empty DB |
 | `ANVIL_ADMIN_PASSWORD` | *(random)* | Initial admin password (auto-generated if unset) |
 | `ANVIL_JWT_SECRET` | *(persisted)* | HS256 JWT secret (stored in `app_meta` if unset) |
+| `ANVIL_SSH_SECRET` | *(persisted)* | Optional passphrase deriving the AES-256-GCM key for encrypted SSH passwords/private keys (auto-generated random key in `app_meta` if unset) |
 | `ANVIL_GITLAB_TOKEN` | *(unset)* | Optional `X-Gitlab-Token` for `/api/webhooks/gitlab` |
 
 ## License

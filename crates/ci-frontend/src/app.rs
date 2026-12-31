@@ -4,10 +4,11 @@ use ci_common::{
     AuthResponse, BatchViewRequest, Build, BuildStatus, ChangePasswordRequest, CreateUserRequest,
     GitAuthStatus, GitAuthVerifyRequest, GitAuthVerifyResponse, HealthResponse,
     ImportJenkinsRequest, ImportJenkinsResponse, Job, JobKind, JobParam, JobSummary, LogEvent,
-    LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshTarget,
-    TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest,
+    LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshAuthType,
+    SshTarget, TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest,
     UpsertJobRequest, UpsertNotifyChannelRequest, UpsertSshTargetRequest, User, UserRole,
-    WeChatConfig, extract_git_https_host, git_auth_matches_host, job_in_view, normalize_git_host,
+    VerifySshTargetResponse, WeChatConfig, extract_git_https_host, git_auth_matches_host,
+    job_in_view, normalize_git_host,
     parse_job_views, toggle_job_view,
 };
 use leptos::prelude::*;
@@ -2134,7 +2135,7 @@ fn SshPage(ctx: AppCtx) -> impl IntoView {
             <div class="panel">
                 <div class="table-wrap">
                     <table class="data-table">
-                        <thead><tr><th>"名称"</th><th>"主机"</th><th>"端口"</th><th>"用户"</th><th>"私钥路径"</th><th>"远程目录"</th><th class="right">"操作"</th></tr></thead>
+                        <thead><tr><th>"名称"</th><th>"主机"</th><th>"端口"</th><th>"用户"</th><th>"认证方式"</th><th>"远程目录"</th><th class="right">"操作"</th></tr></thead>
                         <tbody>
                             {move || {
                                 let list = ctx.ssh_targets.get();
@@ -2143,26 +2144,64 @@ fn SshPage(ctx: AppCtx) -> impl IntoView {
                                 }
                                 list.into_iter().map(|t| {
                                     let id = t.id;
+                                    let t_name = t.name.clone();
+                                    let auth_cls = match t.auth_type {
+                                        SshAuthType::PrivateKey => "meta-chip kind-shell",
+                                        SshAuthType::Password => "meta-chip kind-frontend",
+                                    };
+                                    let auth_label = match t.auth_type {
+                                        SshAuthType::PrivateKey => "私钥",
+                                        SshAuthType::Password => "密码",
+                                    };
                                     view! {
                                         <tr>
                                             <td style="font-weight:600;color:var(--text)">{t.name}</td>
                                             <td class="mono">{t.host}</td>
                                             <td class="mono">{t.port}</td>
                                             <td class="mono">{t.username}</td>
-                                            <td class="mono xs">{t.key_path.unwrap_or_else(|| "—".to_string())}</td>
-                                            <td class="mono xs">{t.remote_dir}</td>
+                                            <td>
+                                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                                                    <span class=auth_cls>{auth_label}</span>
+                                                    <span class="muted xs mono">{t.secret_hint}</span>
+                                                </div>
+                                            </td>
+                                            <td class="mono xs">{if t.remote_dir.is_empty() { "—".to_string() } else { t.remote_dir }}</td>
                                             <td class="right">
-                                                <button class="btn danger xs" on:click=move |_| {
-                                                    ctx.confirm("删除 SSH 目标", "确认删除该 SSH 目标？", "删除", true, move || {
+                                                <div class="row-actions">
+                                                    <button class="btn ghost xs" on:click=move |_| {
                                                         let tok = ctx.token.get_untracked();
+                                                        let label = t_name.clone();
                                                         spawn_local(async move {
-                                                            match send_empty("DELETE", &format!("/api/admin/ssh-targets/{id}"), &tok, None).await {
-                                                                Ok(()) => { ctx.toast("已删除 SSH 目标", "ok"); ctx.load_ssh(); }
+                                                            match send_json::<_, VerifySshTargetResponse>(
+                                                                "POST",
+                                                                &format!("/api/admin/ssh-targets/{id}/verify"),
+                                                                &tok,
+                                                                &serde_json::json!({}),
+                                                            ).await {
+                                                                Ok(res) if res.ok => {
+                                                                    let d = res.detail.unwrap_or_default();
+                                                                    ctx.toast(format!("{label}: {} {d}", res.message), "ok");
+                                                                }
+                                                                Ok(res) => {
+                                                                    let d = res.detail.unwrap_or_default();
+                                                                    ctx.toast(format!("{label}: {} {d}", res.message), "err");
+                                                                }
                                                                 Err(e) => ctx.toast(e, "err"),
                                                             }
                                                         });
-                                                    });
-                                                }>"删除"</button>
+                                                    }>"校验"</button>
+                                                    <button class="btn danger xs" on:click=move |_| {
+                                                        ctx.confirm("删除 SSH 目标", "确认删除该 SSH 目标？", "删除", true, move || {
+                                                            let tok = ctx.token.get_untracked();
+                                                            spawn_local(async move {
+                                                                match send_empty("DELETE", &format!("/api/admin/ssh-targets/{id}"), &tok, None).await {
+                                                                    Ok(()) => { ctx.toast("已删除 SSH 目标", "ok"); ctx.load_ssh(); }
+                                                                    Err(e) => ctx.toast(e, "err"),
+                                                                }
+                                                            });
+                                                        });
+                                                    }>"删除"</button>
+                                                </div>
                                             </td>
                                         </tr>
                                     }
@@ -3359,40 +3398,246 @@ fn SshModal(ctx: AppCtx) -> impl IntoView {
     let host = RwSignal::new(String::new());
     let port = RwSignal::new("22".to_string());
     let username = RwSignal::new("root".to_string());
-    let key_path = RwSignal::new(String::new());
+    let auth_type = RwSignal::new(SshAuthType::Password);
+    let password = RwSignal::new(String::new());
+    let private_key = RwSignal::new(String::new());
+    let key_passphrase = RwSignal::new(String::new());
     let remote_dir = RwSignal::new(String::new());
+    let verifying = RwSignal::new(false);
+    let saving = RwSignal::new(false);
+    let verify_result = RwSignal::new(Option::<VerifySshTargetResponse>::None);
+
+    let build_req = move || -> Result<UpsertSshTargetRequest, String> {
+        let nm = name.get_untracked().trim().to_string();
+        let hs = host.get_untracked().trim().to_string();
+        let pt: u16 = port
+            .get_untracked()
+            .trim()
+            .parse()
+            .ok()
+            .filter(|p: &u16| *p >= 1)
+            .ok_or_else(|| "端口必须是 1-65535 的整数".to_string())?;
+        let usr = username.get_untracked().trim().to_string();
+        let at = auth_type.get_untracked();
+        if nm.is_empty() {
+            return Err("请填写目标名称".into());
+        }
+        if hs.is_empty() {
+            return Err("请填写主机地址".into());
+        }
+        if usr.is_empty() {
+            return Err("请填写用户名".into());
+        }
+        let pw = password.get_untracked();
+        let pk = private_key.get_untracked();
+        let pp = key_passphrase.get_untracked();
+        match at {
+            SshAuthType::Password if pw.is_empty() => return Err("请输入 SSH 登录密码".into()),
+            SshAuthType::PrivateKey if pk.trim().is_empty() => {
+                return Err("请粘贴 SSH 私钥内容".into())
+            }
+            SshAuthType::PrivateKey if !pk.contains("PRIVATE KEY") => {
+                return Err("私钥格式无效（需包含 BEGIN ... PRIVATE KEY 头）".into())
+            }
+            _ => {}
+        }
+        Ok(UpsertSshTargetRequest {
+            name: nm,
+            host: hs,
+            port: pt,
+            username: usr,
+            auth_type: at,
+            password: if at == SshAuthType::Password && !pw.is_empty() {
+                Some(pw)
+            } else {
+                None
+            },
+            private_key: if at == SshAuthType::PrivateKey && !pk.trim().is_empty() {
+                Some(pk)
+            } else {
+                None
+            },
+            key_passphrase: if at == SshAuthType::PrivateKey && !pp.is_empty() {
+                Some(pp)
+            } else {
+                None
+            },
+            key_path: None,
+            remote_dir: remote_dir.get_untracked().trim().to_string(),
+        })
+    };
+
+    let reset_form = move || {
+        name.set(String::new());
+        host.set(String::new());
+        port.set("22".to_string());
+        username.set("root".to_string());
+        auth_type.set(SshAuthType::Password);
+        password.set(String::new());
+        private_key.set(String::new());
+        key_passphrase.set(String::new());
+        remote_dir.set(String::new());
+        verify_result.set(None);
+    };
+
+    let on_verify = move |_| {
+        let req = match build_req() {
+            Ok(r) => r,
+            Err(e) => {
+                verify_result.set(Some(VerifySshTargetResponse {
+                    ok: false,
+                    message: "参数校验失败".into(),
+                    detail: Some(e),
+                }));
+                return;
+            }
+        };
+        verifying.set(true);
+        verify_result.set(None);
+        let tok = ctx.token.get_untracked();
+        spawn_local(async move {
+            match send_json::<_, VerifySshTargetResponse>(
+                "POST",
+                "/api/admin/ssh-targets/verify",
+                &tok,
+                &req,
+            )
+            .await
+            {
+                Ok(res) => verify_result.set(Some(res)),
+                Err(e) => verify_result.set(Some(VerifySshTargetResponse {
+                    ok: false,
+                    message: "校验请求失败".into(),
+                    detail: Some(e),
+                })),
+            }
+            verifying.set(false);
+        });
+    };
 
     view! {
         <Show when=move || ctx.ssh_modal_open.get()>
             <div class="modal">
-                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                <form class="modal-panel" on:submit=move |ev: leptos::ev::SubmitEvent| {
                     ev.prevent_default();
-                    let req = UpsertSshTargetRequest {
-                        name: name.get_untracked().trim().to_string(),
-                        host: host.get_untracked().trim().to_string(),
-                        port: port.get_untracked().parse().unwrap_or(22),
-                        username: username.get_untracked().trim().to_string(),
-                        key_path: Some(key_path.get_untracked().trim().to_string()).filter(|s| !s.is_empty()),
-                        remote_dir: remote_dir.get_untracked().trim().to_string(),
+                    let req = match build_req() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            verify_result.set(Some(VerifySshTargetResponse {
+                                ok: false,
+                                message: "参数校验失败".into(),
+                                detail: Some(e),
+                            }));
+                            return;
+                        }
                     };
+                    saving.set(true);
                     let tok = ctx.token.get_untracked();
                     spawn_local(async move {
                         match send_json::<_, SshTarget>("POST", "/api/admin/ssh-targets", &tok, &req).await {
-                            Ok(_) => { ctx.ssh_modal_open.set(false); ctx.toast("SSH 目标已添加", "ok"); ctx.load_ssh(); }
-                            Err(e) => ctx.toast(e, "err"),
+                            Ok(_) => {
+                                reset_form();
+                                ctx.ssh_modal_open.set(false);
+                                ctx.toast("SSH 目标已加密保存", "ok");
+                                ctx.load_ssh();
+                            }
+                            Err(e) => {
+                                verify_result.set(Some(VerifySshTargetResponse {
+                                    ok: false,
+                                    message: "保存失败".into(),
+                                    detail: Some(e.clone()),
+                                }));
+                                ctx.toast(e, "err");
+                            }
                         }
+                        saving.set(false);
                     });
                 }>
-                    <div class="modal-head"><strong>"添加 SSH 目标"</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.ssh_modal_open.set(false)>"✕"</button></div>
-                    <div class="modal-body form-grid">
-                        <div class="field full"><label>"名称 *"</label><input required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></div>
-                        <div class="field"><label>"主机 *"</label><input required prop:value=move || host.get() on:input=move |ev| host.set(event_target_value(&ev)) /></div>
-                        <div class="field"><label>"端口"</label><input type="number" prop:value=move || port.get() on:input=move |ev| port.set(event_target_value(&ev)) /></div>
-                        <div class="field"><label>"用户名"</label><input prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></div>
-                        <div class="field"><label>"私钥路径"</label><input placeholder="/root/.ssh/id_rsa" prop:value=move || key_path.get() on:input=move |ev| key_path.set(event_target_value(&ev)) /></div>
-                        <div class="field full"><label>"远程目录"</label><input placeholder="/data/app" prop:value=move || remote_dir.get() on:input=move |ev| remote_dir.set(event_target_value(&ev)) /></div>
+                    <div class="modal-head">
+                        <div>
+                            <strong>"添加 SSH 目标"</strong>
+                            <div class="muted xs">"凭据直接输入，后端使用 AES-256-GCM 加密存储"</div>
+                        </div>
+                        <div class="spacer"></div>
+                        <button type="button" class="icon-btn" on:click=move |_| { reset_form(); ctx.ssh_modal_open.set(false); }>"✕"</button>
                     </div>
-                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.ssh_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存"</button></div>
+                    <div class="modal-body form-grid">
+                        <div class="field full"><label>"名称 *"</label><input required placeholder="例如 prod-app-01" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"主机 *"</label><input required placeholder="域名或 IP" prop:value=move || host.get() on:input=move |ev| host.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"端口 *"</label><input type="number" min="1" max="65535" required prop:value=move || port.get() on:input=move |ev| port.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"用户名 *"</label><input required prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></div>
+                        <div class="field">
+                            <label>"认证方式 *"</label>
+                            <div class="seg-group" style="width:100%">
+                                <button
+                                    type="button"
+                                    class=move || if auth_type.get() == SshAuthType::Password { "seg-btn active" } else { "seg-btn" }
+                                    style="flex:1;font-size:12.5px"
+                                    on:click=move |_| { auth_type.set(SshAuthType::Password); verify_result.set(None); }
+                                >"密码认证"</button>
+                                <button
+                                    type="button"
+                                    class=move || if auth_type.get() == SshAuthType::PrivateKey { "seg-btn active" } else { "seg-btn" }
+                                    style="flex:1;font-size:12.5px"
+                                    on:click=move |_| { auth_type.set(SshAuthType::PrivateKey); verify_result.set(None); }
+                                >"私钥认证"</button>
+                            </div>
+                        </div>
+                        <Show when=move || auth_type.get() == SshAuthType::Password>
+                            <div class="field full">
+                                <label>"SSH 密码 *（加密保存，保存后不再回显）"</label>
+                                <input
+                                    type="password"
+                                    autocomplete="new-password"
+                                    placeholder="直接输入远程主机登录密码"
+                                    prop:value=move || password.get()
+                                    on:input=move |ev| password.set(event_target_value(&ev))
+                                />
+                            </div>
+                        </Show>
+                        <Show when=move || auth_type.get() == SshAuthType::PrivateKey>
+                            <div class="field full">
+                                <label>"SSH 私钥内容 *（加密保存，保存后不再回显）"</label>
+                                <textarea
+                                    class="code-input"
+                                    rows="6"
+                                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"
+                                    prop:value=move || private_key.get()
+                                    on:input=move |ev| private_key.set(event_target_value(&ev))
+                                ></textarea>
+                            </div>
+                            <div class="field full">
+                                <label>"私钥口令（可选，若私钥已设置 passphrase）"</label>
+                                <input
+                                    type="password"
+                                    autocomplete="new-password"
+                                    placeholder="无口令可留空"
+                                    prop:value=move || key_passphrase.get()
+                                    on:input=move |ev| key_passphrase.set(event_target_value(&ev))
+                                />
+                            </div>
+                        </Show>
+                        <div class="field full"><label>"远程目录"</label><input placeholder="/data/app" prop:value=move || remote_dir.get() on:input=move |ev| remote_dir.set(event_target_value(&ev)) /></div>
+                        {move || verify_result.get().map(|res| {
+                            let cls = if res.ok { "cred-verify ok full" } else { "cred-verify err full" };
+                            view! {
+                                <div class=cls style="margin-top:0">
+                                    <span class="cred-verify-badge">{res.message}</span>
+                                    {res.detail.map(|d| view! { <span class="mono xs">{d}</span> })}
+                                </div>
+                            }
+                        })}
+                    </div>
+                    <div class="modal-foot">
+                        <button type="button" class="btn ghost" disabled=move || verifying.get() on:click=on_verify>
+                            {move || if verifying.get() { "校验中..." } else { "校验连接" }}
+                        </button>
+                        <div class="spacer"></div>
+                        <button type="button" class="btn ghost" on:click=move |_| { reset_form(); ctx.ssh_modal_open.set(false); }>"取消"</button>
+                        <button type="submit" class="btn primary" disabled=move || saving.get()>
+                            {move || if saving.get() { "加密保存中..." } else { "加密保存" }}
+                        </button>
+                    </div>
                 </form>
             </div>
         </Show>

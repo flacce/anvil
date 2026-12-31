@@ -71,6 +71,10 @@ impl Storage {
                 host TEXT NOT NULL,
                 port INTEGER NOT NULL DEFAULT 22,
                 username TEXT NOT NULL DEFAULT 'root',
+                auth_type TEXT NOT NULL DEFAULT 'password',
+                secret_enc TEXT,
+                passphrase_enc TEXT,
+                secret_hint TEXT NOT NULL DEFAULT '',
                 key_path TEXT,
                 remote_dir TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
@@ -137,12 +141,17 @@ impl Storage {
                 .await
                 .map_err(|e| AppError::Storage(format!("schema init failed: {e}")))?;
         }
-        // Seamless migration for existing databases created before multi-channel notifications.
-        let _ = sqlx::query(
+        // Seamless migrations for existing databases.
+        let migrations = [
             "ALTER TABLE jobs ADD COLUMN notify_channel_ids_json TEXT NOT NULL DEFAULT '[]'",
-        )
-        .execute(&self.pool)
-        .await;
+            "ALTER TABLE ssh_targets ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'password'",
+            "ALTER TABLE ssh_targets ADD COLUMN secret_enc TEXT",
+            "ALTER TABLE ssh_targets ADD COLUMN passphrase_enc TEXT",
+            "ALTER TABLE ssh_targets ADD COLUMN secret_hint TEXT NOT NULL DEFAULT ''",
+        ];
+        for sql in migrations {
+            let _ = sqlx::query(sql).execute(&self.pool).await;
+        }
         Ok(())
     }
 
@@ -225,6 +234,33 @@ impl Storage {
         let generated = generate_hex_secret(32);
         self.set_meta("jwt_secret", &generated).await?;
         Ok(generated)
+    }
+
+    /// Returns a 32-byte AES-256-GCM master key for encrypting stored SSH credentials.
+    /// Uses `ANVIL_SSH_SECRET` env var when set, otherwise persists a random key in `app_meta`.
+    pub async fn get_or_create_ssh_master_key(&self) -> AppResult<[u8; 32]> {
+        if let Ok(env_secret) = std::env::var("ANVIL_SSH_SECRET") {
+            let trimmed = env_secret.trim();
+            if trimmed.len() >= 16 {
+                return Ok(crate::crypto::derive_key_from_passphrase(trimmed));
+            }
+        }
+        if let Some(existing) = self.get_meta("ssh_master_key").await? {
+            if let Ok(raw) = hex::decode(existing.trim()) {
+                if raw.len() == 32 {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&raw);
+                    return Ok(out);
+                }
+            }
+        }
+        let generated = generate_hex_secret(32);
+        self.set_meta("ssh_master_key", &generated).await?;
+        let raw = hex::decode(&generated)
+            .map_err(|e| AppError::Internal(format!("invalid generated key hex: {e}")))?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Ok(out)
     }
 
     pub async fn get_wechat_config(&self) -> AppResult<WeChatConfig> {
