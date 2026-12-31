@@ -1,4 +1,6 @@
 /target
+crates/ci-frontend/target
+crates/ci-webui/dist
 *.db
 *.db-shm
 *.db-wal

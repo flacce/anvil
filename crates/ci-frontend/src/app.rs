@@ -1,0 +1,2516 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use ci_common::{
+    AuthResponse, Build, BuildStatus, CreateUserRequest, HealthResponse, ImportJenkinsRequest,
+    ImportJenkinsResponse, Job, JobKind, JobParam, JobSummary, LogEvent, LoginRequest,
+    NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshTarget,
+    TriggerBuildRequest, TriggerBuildResponse, UpdateUserRequest, UpsertJobRequest,
+    UpsertNotifyChannelRequest, UpsertSshTargetRequest, User, UserRole, WeChatConfig,
+    BatchViewRequest, ChangePasswordRequest,
+};
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use uuid::Uuid;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{EventSource, HtmlElement, KeyboardEvent, MessageEvent};
+
+use crate::ansi::{ansi_to_html, classify_line, strip_ansi};
+use crate::api::{
+    copy_to_clipboard, download_text_file, encode_uri_component, get_json, get_text, local_get,
+    local_remove, local_set, origin, query_param, send_empty, send_json,
+};
+use crate::helpers::{
+    build_status_str, count_pattern_matches, fmt_duration, fmt_rel_time, fmt_uptime,
+    job_effective_status, job_kind_str, status_label, unique_views,
+};
+
+#[derive(Clone)]
+struct ToastItem {
+    id: u64,
+    msg: String,
+    kind: &'static str,
+}
+
+#[derive(Clone)]
+struct LogLine {
+    n: usize,
+    raw: String,
+    plain: String,
+}
+
+#[derive(Clone)]
+struct JobDraft {
+    id: Option<Uuid>,
+    name: String,
+    view_name: String,
+    description: String,
+    kind: JobKind,
+    enabled: bool,
+    git_url: String,
+    git_branch: String,
+    maven_args: String,
+    shell_script: String,
+    ssh_target_id: String,
+    params: Vec<JobParam>,
+    days_to_keep: i32,
+    num_to_keep: i32,
+    timeout_secs: u64,
+    wx_notify: bool,
+    wx_webhook: String,
+    notify_channel_ids: BTreeSet<Uuid>,
+}
+
+impl JobDraft {
+    fn new_default(view_name: String) -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            view_name,
+            description: String::new(),
+            kind: JobKind::Shell,
+            enabled: true,
+            git_url: String::new(),
+            git_branch: "dev".to_string(),
+            maven_args: String::new(),
+            shell_script: String::new(),
+            ssh_target_id: String::new(),
+            params: Vec::new(),
+            days_to_keep: 7,
+            num_to_keep: 10,
+            timeout_secs: 1800,
+            wx_notify: true,
+            wx_webhook: String::new(),
+            notify_channel_ids: BTreeSet::new(),
+        }
+    }
+
+    fn from_job(j: &Job) -> Self {
+        Self {
+            id: Some(j.id),
+            name: j.name.clone(),
+            view_name: j.view_name.clone(),
+            description: j.description.clone(),
+            kind: j.kind,
+            enabled: j.enabled,
+            git_url: j.git_url.clone().unwrap_or_default(),
+            git_branch: j.git_branch.clone(),
+            maven_args: j.maven_args.clone().unwrap_or_default(),
+            shell_script: j.shell_script.clone(),
+            ssh_target_id: j.ssh_target_id.map(|u| u.to_string()).unwrap_or_default(),
+            params: j.params.clone(),
+            days_to_keep: j.days_to_keep,
+            num_to_keep: j.num_to_keep,
+            timeout_secs: j.timeout_secs,
+            wx_notify: j.wx_notify,
+            wx_webhook: j.wx_webhook.clone().unwrap_or_default(),
+            notify_channel_ids: j.notify_channel_ids.iter().copied().collect(),
+        }
+    }
+
+    fn to_request(&self) -> UpsertJobRequest {
+        UpsertJobRequest {
+            name: self.name.trim().to_string(),
+            view_name: if self.view_name.trim().is_empty() {
+                "all".to_string()
+            } else {
+                self.view_name.trim().to_string()
+            },
+            description: self.description.trim().to_string(),
+            kind: self.kind,
+            enabled: self.enabled,
+            git_url: Some(self.git_url.trim().to_string()).filter(|s| !s.is_empty()),
+            git_branch: if self.git_branch.trim().is_empty() {
+                "dev".to_string()
+            } else {
+                self.git_branch.trim().to_string()
+            },
+            maven_args: Some(self.maven_args.trim().to_string()).filter(|s| !s.is_empty()),
+            shell_script: self.shell_script.clone(),
+            ssh_target_id: Uuid::parse_str(self.ssh_target_id.trim()).ok(),
+            params: self
+                .params
+                .iter()
+                .filter(|p| !p.name.trim().is_empty())
+                .cloned()
+                .collect(),
+            days_to_keep: self.days_to_keep,
+            num_to_keep: self.num_to_keep,
+            timeout_secs: self.timeout_secs,
+            wx_notify: self.wx_notify,
+            wx_webhook: Some(self.wx_webhook.trim().to_string()).filter(|s| !s.is_empty()),
+            notify_channel_ids: self.notify_channel_ids.iter().copied().collect(),
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        serde_json::to_string(&self.to_request()).unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+struct ConfirmState {
+    title: String,
+    msg: String,
+    confirm_label: String,
+    danger: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AppCtx {
+    token: RwSignal<String>,
+    user: RwSignal<Option<AuthResponse>>,
+    page: RwSignal<String>,
+    view: RwSignal<String>,
+    status_filter: RwSignal<String>,
+    activity_filter: RwSignal<String>,
+    layout: RwSignal<String>,
+    search: RwSignal<String>,
+    admin_nav_open: RwSignal<bool>,
+    mobile_menu_open: RwSignal<bool>,
+
+    health: RwSignal<Option<HealthResponse>>,
+    jobs: RwSignal<Vec<JobSummary>>,
+    builds: RwSignal<Vec<Build>>,
+    ssh_targets: RwSignal<Vec<SshTarget>>,
+    notify_channels: RwSignal<Vec<NotifyChannel>>,
+    users: RwSignal<Vec<User>>,
+    roles: RwSignal<Vec<RbacRole>>,
+    wechat_cfg: RwSignal<WeChatConfig>,
+
+    // Job editor drawer
+    job_drawer_open: RwSignal<bool>,
+    job_draft: RwSignal<JobDraft>,
+    job_snapshot: RwSignal<String>,
+
+    // Views drawer
+    views_drawer_open: RwSignal<bool>,
+    batch_target_view: RwSignal<String>,
+    batch_selected: RwSignal<BTreeSet<Uuid>>,
+
+    // Build history drawer
+    history_open: RwSignal<bool>,
+    history_job: RwSignal<Option<Job>>,
+    history_builds: RwSignal<Vec<Build>>,
+
+    // Trigger build modal
+    trigger_job: RwSignal<Option<Job>>,
+    trigger_branch: RwSignal<String>,
+    trigger_params: RwSignal<BTreeMap<String, String>>,
+
+    // Log terminal modal
+    log_open: RwSignal<bool>,
+    log_fullscreen: RwSignal<bool>,
+    log_build_id: RwSignal<Option<Uuid>>,
+    log_job_id: RwSignal<Option<Uuid>>,
+    log_job_name: RwSignal<String>,
+    log_build_num: RwSignal<Option<i64>>,
+    log_status: RwSignal<String>,
+    log_meta: RwSignal<String>,
+    log_lines: RwSignal<Vec<LogLine>>,
+    log_search: RwSignal<String>,
+    log_only_errors: RwSignal<bool>,
+    log_autoscroll: RwSignal<bool>,
+
+    // Admin modals
+    ssh_modal_open: RwSignal<bool>,
+    user_modal_open: RwSignal<bool>,
+    editing_user: RwSignal<Option<User>>,
+    role_modal_open: RwSignal<bool>,
+    editing_role: RwSignal<Option<RbacRole>>,
+    notify_modal_open: RwSignal<bool>,
+    editing_channel: RwSignal<Option<NotifyChannel>>,
+    pw_modal_open: RwSignal<bool>,
+
+    // Import feedback
+    import_result: RwSignal<Option<String>>,
+
+    // Confirm modal & toasts
+    confirm_state: RwSignal<Option<ConfirmState>>,
+    confirm_action: RwSignal<u64>,
+    toasts: RwSignal<Vec<ToastItem>>,
+    toast_seq: RwSignal<u64>,
+}
+
+// Global non-Send storage for browser-only handles (EventSource & confirm callback)
+thread_local! {
+    static ACTIVE_ES: std::cell::RefCell<Option<EventSource>> = const { std::cell::RefCell::new(None) };
+    static PENDING_CONFIRM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl AppCtx {
+    fn new() -> Self {
+        let token = local_get("anvil_token")
+            .or_else(|| local_get("vci_token"))
+            .unwrap_or_default();
+        let user = local_get("anvil_user")
+            .or_else(|| local_get("vci_user"))
+            .and_then(|s| serde_json::from_str::<AuthResponse>(&s).ok());
+        let layout = local_get("anvil_layout").unwrap_or_else(|| "grid".to_string());
+        let admin_nav_open = local_get("anvil_admin_nav_open").as_deref() == Some("1");
+
+        Self {
+            token: RwSignal::new(token),
+            user: RwSignal::new(user),
+            page: RwSignal::new("pipelines".to_string()),
+            view: RwSignal::new("all".to_string()),
+            status_filter: RwSignal::new("all".to_string()),
+            activity_filter: RwSignal::new("all".to_string()),
+            layout: RwSignal::new(layout),
+            search: RwSignal::new(String::new()),
+            admin_nav_open: RwSignal::new(admin_nav_open),
+            mobile_menu_open: RwSignal::new(false),
+            health: RwSignal::new(None),
+            jobs: RwSignal::new(Vec::new()),
+            builds: RwSignal::new(Vec::new()),
+            ssh_targets: RwSignal::new(Vec::new()),
+            notify_channels: RwSignal::new(Vec::new()),
+            users: RwSignal::new(Vec::new()),
+            roles: RwSignal::new(Vec::new()),
+            wechat_cfg: RwSignal::new(WeChatConfig::default()),
+            job_drawer_open: RwSignal::new(false),
+            job_draft: RwSignal::new(JobDraft::new_default("ops".to_string())),
+            job_snapshot: RwSignal::new(String::new()),
+            views_drawer_open: RwSignal::new(false),
+            batch_target_view: RwSignal::new(String::new()),
+            batch_selected: RwSignal::new(BTreeSet::new()),
+            history_open: RwSignal::new(false),
+            history_job: RwSignal::new(None),
+            history_builds: RwSignal::new(Vec::new()),
+            trigger_job: RwSignal::new(None),
+            trigger_branch: RwSignal::new(String::new()),
+            trigger_params: RwSignal::new(BTreeMap::new()),
+            log_open: RwSignal::new(false),
+            log_fullscreen: RwSignal::new(false),
+            log_build_id: RwSignal::new(None),
+            log_job_id: RwSignal::new(None),
+            log_job_name: RwSignal::new(String::new()),
+            log_build_num: RwSignal::new(None),
+            log_status: RwSignal::new(String::new()),
+            log_meta: RwSignal::new(String::new()),
+            log_lines: RwSignal::new(Vec::new()),
+            log_search: RwSignal::new(String::new()),
+            log_only_errors: RwSignal::new(false),
+            log_autoscroll: RwSignal::new(true),
+            ssh_modal_open: RwSignal::new(false),
+            user_modal_open: RwSignal::new(false),
+            editing_user: RwSignal::new(None),
+            role_modal_open: RwSignal::new(false),
+            editing_role: RwSignal::new(None),
+            notify_modal_open: RwSignal::new(false),
+            editing_channel: RwSignal::new(None),
+            pw_modal_open: RwSignal::new(false),
+            import_result: RwSignal::new(None),
+            confirm_state: RwSignal::new(None),
+            confirm_action: RwSignal::new(0),
+            toasts: RwSignal::new(Vec::new()),
+            toast_seq: RwSignal::new(0),
+        }
+    }
+
+    fn is_admin(self) -> bool {
+        self.user
+            .get_untracked()
+            .map(|u| u.role == UserRole::Admin)
+            .unwrap_or(false)
+    }
+
+    fn is_admin_reactive(self) -> bool {
+        self.user
+            .get()
+            .map(|u| u.role == UserRole::Admin)
+            .unwrap_or(false)
+    }
+
+    fn toast(self, msg: impl Into<String>, kind: &'static str) {
+        let id = self.toast_seq.get_untracked() + 1;
+        self.toast_seq.set(id);
+        let msg = msg.into();
+        self.toasts.update(|list| list.push(ToastItem { id, msg, kind }));
+        let toasts = self.toasts;
+        gloo_timeout(3200, move || {
+            toasts.update(|list| list.retain(|t| t.id != id));
+        });
+    }
+
+    fn confirm(
+        self,
+        title: impl Into<String>,
+        msg: impl Into<String>,
+        confirm_label: impl Into<String>,
+        danger: bool,
+        on_ok: impl FnOnce() + 'static,
+    ) {
+        PENDING_CONFIRM.with(|slot| *slot.borrow_mut() = Some(Box::new(on_ok)));
+        self.confirm_state.set(Some(ConfirmState {
+            title: title.into(),
+            msg: msg.into(),
+            confirm_label: confirm_label.into(),
+            danger,
+        }));
+    }
+
+    fn resolve_confirm(self, accepted: bool) {
+        self.confirm_state.set(None);
+        let cb = PENDING_CONFIRM.with(|slot| slot.borrow_mut().take());
+        if accepted && let Some(f) = cb {
+            f();
+        }
+        self.confirm_action.update(|n| *n += 1);
+    }
+
+    fn logout(self, silent: bool) {
+        close_log_es();
+        self.log_open.set(false);
+        self.token.set(String::new());
+        self.user.set(None);
+        local_remove("anvil_token");
+        local_remove("anvil_user");
+        local_remove("vci_token");
+        local_remove("vci_user");
+        if !silent {
+            self.toast("已退出登录", "info");
+        }
+    }
+
+    fn refresh_core(self) {
+        let tok = self.token.get_untracked();
+        if tok.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            match get_json::<HealthResponse>("/api/health", &tok).await {
+                Ok(h) => self.health.set(Some(h)),
+                Err(e) if e.contains("401") || e.contains("认证") => {
+                    self.logout(true);
+                    return;
+                }
+                Err(_) => {}
+            }
+            if let Ok(jobs) = get_json::<Vec<JobSummary>>("/api/jobs", &tok).await {
+                self.jobs.set(jobs);
+            }
+        });
+    }
+
+    fn refresh_all(self) {
+        self.refresh_core();
+        if self.is_admin() {
+            let tok = self.token.get_untracked();
+            spawn_local(async move {
+                if let Ok(list) = get_json::<Vec<SshTarget>>("/api/admin/ssh-targets", &tok).await {
+                    self.ssh_targets.set(list);
+                }
+                if let Ok(list) =
+                    get_json::<Vec<NotifyChannel>>("/api/admin/notify-channels", &tok).await
+                {
+                    self.notify_channels.set(list);
+                }
+            });
+        }
+        match self.page.get_untracked().as_str() {
+            "activity" => self.load_activity(),
+            "ssh" => self.load_ssh(),
+            "users" => self.load_users_and_roles(),
+            "settings" => self.load_settings(),
+            _ => {}
+        }
+    }
+
+    fn load_activity(self) {
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            match get_json::<Vec<Build>>("/api/builds?limit=60", &tok).await {
+                Ok(list) => self.builds.set(list),
+                Err(e) => self.toast(e, "err"),
+            }
+        });
+    }
+
+    fn load_ssh(self) {
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            match get_json::<Vec<SshTarget>>("/api/admin/ssh-targets", &tok).await {
+                Ok(list) => self.ssh_targets.set(list),
+                Err(e) => self.toast(e, "err"),
+            }
+        });
+    }
+
+    fn load_users_and_roles(self) {
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            if let Ok(list) = get_json::<Vec<User>>("/api/admin/users", &tok).await {
+                self.users.set(list);
+            }
+            if let Ok(list) = get_json::<Vec<RbacRole>>("/api/admin/roles", &tok).await {
+                self.roles.set(list);
+            }
+        });
+    }
+
+    fn load_settings(self) {
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            if let Ok(cfg) = get_json::<WeChatConfig>("/api/admin/wechat", &tok).await {
+                self.wechat_cfg.set(cfg);
+            }
+            if let Ok(list) =
+                get_json::<Vec<NotifyChannel>>("/api/admin/notify-channels", &tok).await
+            {
+                self.notify_channels.set(list);
+            }
+        });
+    }
+
+    fn open_job_drawer(self, job: Option<Job>) {
+        let cur_view = self.view.get_untracked();
+        let draft = match job {
+            Some(ref j) => JobDraft::from_job(j),
+            None => JobDraft::new_default(if cur_view == "all" {
+                "ops".to_string()
+            } else {
+                cur_view
+            }),
+        };
+        let snap = draft.snapshot();
+        self.job_draft.set(draft);
+        self.job_snapshot.set(snap);
+        self.job_drawer_open.set(true);
+        if self.is_admin() {
+            self.load_ssh();
+            self.load_settings();
+        }
+    }
+
+    fn request_close_job_drawer(self) {
+        let cur = self.job_draft.get_untracked().snapshot();
+        let orig = self.job_snapshot.get_untracked();
+        if !orig.is_empty() && cur != orig {
+            self.confirm(
+                "放弃未保存修改",
+                "当前任务有未保存的修改，确定放弃修改并关闭吗？",
+                "放弃并关闭",
+                true,
+                move || {
+                    self.job_snapshot.set(String::new());
+                    self.job_drawer_open.set(false);
+                },
+            );
+        } else {
+            self.job_snapshot.set(String::new());
+            self.job_drawer_open.set(false);
+        }
+    }
+
+    fn open_views_drawer(self, preselect: Option<Uuid>, prefill: String) {
+        let mut set = BTreeSet::new();
+        if let Some(id) = preselect {
+            set.insert(id);
+        }
+        self.batch_selected.set(set);
+        let cur = self.view.get_untracked();
+        self.batch_target_view.set(if !prefill.is_empty() {
+            prefill
+        } else if cur == "all" {
+            String::new()
+        } else {
+            cur
+        });
+        self.views_drawer_open.set(true);
+    }
+
+    fn open_history(self, job: Job) {
+        let tok = self.token.get_untracked();
+        let jid = job.id;
+        self.history_job.set(Some(job));
+        self.history_builds.set(Vec::new());
+        self.history_open.set(true);
+        spawn_local(async move {
+            match get_json::<Vec<Build>>(&format!("/api/jobs/{jid}/builds?limit=50"), &tok).await {
+                Ok(list) => self.history_builds.set(list),
+                Err(e) => self.toast(e, "err"),
+            }
+        });
+    }
+
+    fn open_trigger(self, job: Job) {
+        let mut map = BTreeMap::new();
+        for p in &job.params {
+            map.insert(p.name.clone(), p.default_value.clone());
+        }
+        self.trigger_branch.set(job.git_branch.clone());
+        self.trigger_params.set(map);
+        self.trigger_job.set(Some(job));
+    }
+
+    fn open_log(
+        self,
+        build_id: Uuid,
+        job_id: Option<Uuid>,
+        job_name: String,
+        build_num: Option<i64>,
+        status: String,
+    ) {
+        close_log_es();
+        self.log_build_id.set(Some(build_id));
+        self.log_job_id.set(job_id);
+        self.log_job_name.set(job_name);
+        self.log_build_num.set(build_num);
+        self.log_status.set(status);
+        self.log_meta.set(String::new());
+        self.log_lines.set(Vec::new());
+        self.log_open.set(true);
+
+        let tok = self.token.get_untracked();
+        spawn_local(async move {
+            if let Ok(b) = get_json::<Build>(&format!("/api/builds/{build_id}"), &tok).await {
+                if self.log_build_id.get_untracked() != Some(build_id) {
+                    return;
+                }
+                self.log_job_id.set(Some(b.job_id));
+                self.log_job_name.set(b.job_name);
+                self.log_build_num.set(Some(b.build_number));
+                self.log_status.set(b.status.as_str().to_string());
+                let mut meta = Vec::new();
+                if let Some(br) = b.git_branch {
+                    meta.push(br);
+                }
+                if let Some(c) = b.git_commit {
+                    meta.push(c.chars().take(7).collect());
+                }
+                meta.push(b.triggered_by);
+                if let Some(d) = b.duration_ms {
+                    meta.push(fmt_duration(Some(d)));
+                }
+                self.log_meta.set(meta.join(" · "));
+            }
+        });
+
+        let url = format!(
+            "/api/builds/{build_id}/events?token={}",
+            encode_uri_component(&self.token.get_untracked())
+        );
+        if let Ok(es) = EventSource::new(&url) {
+            let on_msg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+                if self.log_build_id.get_untracked() != Some(build_id) {
+                    return;
+                }
+                let Some(raw_data) = ev.data().as_string() else {
+                    return;
+                };
+                let Ok(parsed) = serde_json::from_str::<LogEvent>(&raw_data) else {
+                    return;
+                };
+                match parsed {
+                    LogEvent::Line { seq, text } => {
+                        let plain = strip_ansi(&text);
+                        self.log_lines.update(|lines| {
+                            lines.push(LogLine {
+                                n: seq + 1,
+                                raw: text,
+                                plain,
+                            });
+                        });
+                        if self.log_autoscroll.get_untracked() {
+                            scroll_log_bottom();
+                        }
+                    }
+                    LogEvent::Done {
+                        status,
+                        duration_ms,
+                        ..
+                    } => {
+                        self.log_status.set(build_status_str(status).to_string());
+                        let cur_meta = self.log_meta.get_untracked();
+                        if !cur_meta.contains('s') {
+                            self.log_meta
+                                .set(format!("{cur_meta} · {}", fmt_duration(Some(duration_ms))));
+                        }
+                        close_log_es();
+                        self.refresh_core();
+                    }
+                }
+            });
+            es.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+            on_msg.forget();
+
+            let tok_err = self.token.get_untracked();
+            let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                close_log_es();
+                if self.log_lines.get_untracked().is_empty() {
+                    let t = tok_err.clone();
+                    spawn_local(async move {
+                        if let Ok(txt) = get_text(&format!("/api/builds/{build_id}/log"), &t).await
+                        {
+                            let lines: Vec<LogLine> = txt
+                                .lines()
+                                .enumerate()
+                                .map(|(i, l)| LogLine {
+                                    n: i + 1,
+                                    raw: l.to_string(),
+                                    plain: strip_ansi(l),
+                                })
+                                .collect();
+                            self.log_lines.set(lines);
+                        }
+                    });
+                }
+            });
+            es.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+            on_err.forget();
+
+            ACTIVE_ES.with(|slot| *slot.borrow_mut() = Some(es));
+        }
+    }
+
+    fn close_log(self) {
+        close_log_es();
+        self.log_open.set(false);
+        self.log_fullscreen.set(false);
+        self.log_build_id.set(None);
+    }
+
+    fn navigate(self, target: &str) {
+        let next = if matches!(target, "ssh" | "users" | "settings") && !self.is_admin() {
+            "pipelines"
+        } else {
+            target
+        };
+        self.page.set(next.to_string());
+        self.mobile_menu_open.set(false);
+        match next {
+            "activity" => self.load_activity(),
+            "ssh" => self.load_ssh(),
+            "users" => self.load_users_and_roles(),
+            "settings" => self.load_settings(),
+            _ => {}
+        }
+    }
+}
+
+fn close_log_es() {
+    ACTIVE_ES.with(|slot| {
+        if let Some(es) = slot.borrow_mut().take() {
+            es.close();
+        }
+    });
+}
+
+fn scroll_log_bottom() {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("log-output"))
+    {
+        el.set_scroll_top(el.scroll_height());
+    }
+}
+
+fn gloo_timeout(ms: i32, f: impl FnOnce() + 'static) {
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::once(f);
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            ms,
+        );
+        cb.forget();
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let ctx = AppCtx::new();
+
+    // Global keyboard shortcuts (Ctrl+K search, Esc closes topmost layer with dirty guard)
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
+            if (e.ctrl_key() || e.meta_key()) && e.key().eq_ignore_ascii_case("k") {
+                e.prevent_default();
+                if let Some(el) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id("global-search"))
+                    && let Ok(html) = el.dyn_into::<HtmlElement>()
+                {
+                    let _ = html.focus();
+                }
+            } else if e.key() == "Escape" {
+                if ctx.confirm_state.get_untracked().is_some() {
+                    ctx.resolve_confirm(false);
+                } else if ctx.log_open.get_untracked() {
+                    ctx.close_log();
+                } else if ctx.job_drawer_open.get_untracked() {
+                    ctx.request_close_job_drawer();
+                } else if ctx.history_open.get_untracked() {
+                    ctx.history_open.set(false);
+                } else if ctx.trigger_job.get_untracked().is_some() {
+                    ctx.trigger_job.set(None);
+                }
+            }
+        });
+        let _ = win.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    // Periodic refresh every 8s when logged in
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if !ctx.token.get_untracked().is_empty() {
+                ctx.refresh_core();
+            }
+        });
+        let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            8000,
+        );
+        cb.forget();
+    }
+
+    // Initial load & ?build=<id> deep link
+    Effect::new(move |_| {
+        if !ctx.token.get().is_empty() {
+            ctx.refresh_all();
+            if let Some(bid) = query_param("build")
+                && let Ok(id) = Uuid::parse_str(&bid)
+                && ctx.log_build_id.get_untracked().is_none()
+            {
+                ctx.open_log(id, None, "构建日志".to_string(), None, "running".to_string());
+            }
+        }
+    });
+
+    view! {
+        <Show
+            when=move || !ctx.token.get().is_empty()
+            fallback=move || view! { <LoginView ctx /> }
+        >
+            <CockpitShell ctx />
+        </Show>
+        <div class="toast-stack">
+            {move || ctx.toasts.get().into_iter().map(|t| {
+                let cls = format!("toast {}", t.kind);
+                view! { <div class=cls>{t.msg}</div> }
+            }).collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn LoginView(ctx: AppCtx) -> impl IntoView {
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let err_msg = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        err_msg.set(String::new());
+        busy.set(true);
+        let req = LoginRequest {
+            username: username.get_untracked().trim().to_string(),
+            password: password.get_untracked(),
+        };
+        spawn_local(async move {
+            match send_json::<_, AuthResponse>("POST", "/api/auth/login", "", &req).await {
+                Ok(data) => {
+                    local_set("anvil_token", &data.token);
+                    if let Ok(raw) = serde_json::to_string(&data) {
+                        local_set("anvil_user", &raw);
+                    }
+                    ctx.user.set(Some(data.clone()));
+                    ctx.token.set(data.token);
+                }
+                Err(e) => err_msg.set(e),
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <div class="auth-shell">
+            <div class="auth-glow"></div>
+            <form class="auth-card" on:submit=on_submit>
+                <div class="brand-row">
+                    <div class="logo-mark">
+                        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 17h16M6 17l1-5h10l1 5M5 8h14l-2 4H7L5 8zM9 4h6"/>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="brand-name">"Anvil "<span>"CI"</span></div>
+                        <div class="brand-sub">"Pure-Rust Leptos WASM Console"</div>
+                    </div>
+                </div>
+                <div class="field">
+                    <label>"用户名"</label>
+                    <input
+                        type="text"
+                        placeholder="admin"
+                        autocomplete="username"
+                        required
+                        prop:value=move || username.get()
+                        on:input=move |ev| username.set(event_target_value(&ev))
+                    />
+                </div>
+                <div class="field">
+                    <label>"密码"</label>
+                    <input
+                        type="password"
+                        placeholder="输入密码"
+                        autocomplete="current-password"
+                        required
+                        prop:value=move || password.get()
+                        on:input=move |ev| password.set(event_target_value(&ev))
+                    />
+                </div>
+                <button type="submit" class="btn primary lg full-w" disabled=move || busy.get()>
+                    {move || if busy.get() { "登录中..." } else { "进入控制台" }}
+                </button>
+                <p class="form-err">{move || err_msg.get()}</p>
+            </form>
+        </div>
+    }
+}
+
+#[component]
+fn CockpitShell(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <div class="app-shell">
+            <aside class=move || if ctx.mobile_menu_open.get() { "sidebar open" } else { "sidebar" }>
+                <div class="side-brand">
+                    <div class="logo-mark sm">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 17h16M6 17l1-5h10l1 5M5 8h14l-2 4H7L5 8zM9 4h6"/>
+                        </svg>
+                    </div>
+                    <div class="side-brand-text">
+                        <span class="brand-name sm">"Anvil "<span>"CI"</span></span>
+                        <span class="mono muted xs">
+                            {move || ctx.health.get().map(|h| format!("v{}", h.version)).unwrap_or_else(|| "v0.1.0".to_string())}
+                        </span>
+                    </div>
+                </div>
+
+                <nav class="side-nav">
+                    <div class="nav-group-label">"工作台"</div>
+                    <button
+                        class=move || if ctx.page.get() == "pipelines" { "nav-item active" } else { "nav-item" }
+                        on:click=move |_| ctx.navigate("pipelines")
+                    >
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <rect x="3" y="4" width="7" height="7" rx="1.5"/>
+                            <rect x="14" y="4" width="7" height="7" rx="1.5"/>
+                            <rect x="3" y="13" width="7" height="7" rx="1.5"/>
+                            <path d="M14 16.5h7M17.5 13v7"/>
+                        </svg>
+                        <span>"流水线任务"</span>
+                        <span class="nav-badge">{move || ctx.health.get().map(|h| h.job_count).unwrap_or_else(|| ctx.jobs.get().len())}</span>
+                    </button>
+                    <button
+                        class=move || if ctx.page.get() == "activity" { "nav-item active" } else { "nav-item" }
+                        on:click=move |_| ctx.navigate("activity")
+                    >
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M3 12h4l3-8 4 16 3-8h4"/>
+                        </svg>
+                        <span>"构建活动"</span>
+                        <Show when=move || ctx.health.get().map(|h| h.active_builds + h.queued_builds > 0).unwrap_or(false)>
+                            <span class="pulse-dot"></span>
+                        </Show>
+                    </button>
+                </nav>
+
+                <div class="side-footer">
+                    <div class="exec-meter">
+                        <div class="exec-meter-head">
+                            <span>"执行器负载"</span>
+                            <span class="mono">
+                                {move || {
+                                    ctx.health.get()
+                                        .map(|h| format!("{}/{}", h.active_builds, h.max_executors))
+                                        .unwrap_or_else(|| "0/4".to_string())
+                                }}
+                            </span>
+                        </div>
+                        <div class="progress-track">
+                            <div
+                                class="progress-fill"
+                                style=move || {
+                                    let pct = ctx.health.get()
+                                        .map(|h| if h.max_executors == 0 { 0 } else { (h.active_builds * 100 / h.max_executors).min(100) })
+                                        .unwrap_or(0);
+                                    format!("width:{pct}%")
+                                }
+                            ></div>
+                        </div>
+                        <div class="muted xs">
+                            {move || {
+                                ctx.health.get()
+                                    .map(|h| format!("队列 {} · 运行中 {}", h.queued_builds, h.active_builds))
+                                    .unwrap_or_else(|| "队列 0 · 运行中 0".to_string())
+                            }}
+                        </div>
+                    </div>
+
+                    <Show when=move || ctx.is_admin_reactive()>
+                        <div class="admin-collapse">
+                            <button
+                                type="button"
+                                class="collapse-head"
+                                aria-expanded=move || if ctx.admin_nav_open.get() { "true" } else { "false" }
+                                on:click=move |_| {
+                                    let next = !ctx.admin_nav_open.get_untracked();
+                                    ctx.admin_nav_open.set(next);
+                                    local_set("anvil_admin_nav_open", if next { "1" } else { "0" });
+                                }
+                            >
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+                                    <path d="M12 2l7 4v6c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-4z"/>
+                                </svg>
+                                <span>"系统管理"</span>
+                                <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M6 9l6 6 6-6"/>
+                                </svg>
+                            </button>
+                            <Show when=move || ctx.admin_nav_open.get()>
+                                <div class="collapse-body">
+                                    <button
+                                        class=move || if ctx.page.get() == "ssh" { "nav-item sm active" } else { "nav-item sm" }
+                                        on:click=move |_| ctx.navigate("ssh")
+                                    >
+                                        <span>"SSH 目标"</span>
+                                    </button>
+                                    <button
+                                        class=move || if ctx.page.get() == "users" { "nav-item sm active" } else { "nav-item sm" }
+                                        on:click=move |_| ctx.navigate("users")
+                                    >
+                                        <span>"用户与角色"</span>
+                                    </button>
+                                    <button
+                                        class=move || if ctx.page.get() == "settings" { "nav-item sm active" } else { "nav-item sm" }
+                                        on:click=move |_| ctx.navigate("settings")
+                                    >
+                                        <span>"通知与导入"</span>
+                                    </button>
+                                </div>
+                            </Show>
+                        </div>
+                    </Show>
+
+                    <div class="user-card">
+                        <div class="avatar">
+                            {move || ctx.user.get().map(|u| u.username.chars().next().unwrap_or('A').to_ascii_uppercase().to_string()).unwrap_or_else(|| "A".to_string())}
+                        </div>
+                        <div class="user-info">
+                            <div class="user-name">{move || ctx.user.get().map(|u| u.username).unwrap_or_default()}</div>
+                            <div class="muted xs">{move || if ctx.is_admin_reactive() { "管理员" } else { "普通用户" }}</div>
+                        </div>
+                        <button class="icon-btn" title="修改密码" on:click=move |_| ctx.pw_modal_open.set(true)>
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/>
+                            </svg>
+                        </button>
+                        <button class="icon-btn" title="退出登录" on:click=move |_| ctx.logout(false)>
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+            </aside>
+
+            <div class="main-col">
+                <header class="topbar">
+                    <button class="icon-btn mobile-only" title="菜单" on:click=move |_| ctx.mobile_menu_open.update(|v| *v = !*v)>
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M4 6h16M4 12h16M4 18h16"/>
+                        </svg>
+                    </button>
+                    <div class="search-box">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                            <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+                        </svg>
+                        <input
+                            id="global-search"
+                            type="text"
+                            placeholder="搜索任务名、分支、描述... (Ctrl+K)"
+                            prop:value=move || ctx.search.get()
+                            on:input=move |ev| ctx.search.set(event_target_value(&ev))
+                        />
+                        <kbd>"Ctrl+K"</kbd>
+                    </div>
+                    <div class="spacer"></div>
+                    <span class="live-chip">
+                        <span class="dot ok"></span>
+                        <span>{move || ctx.health.get().map(|h| format!("运行 {}", fmt_uptime(h.uptime_secs))).unwrap_or_else(|| "在线".to_string())}</span>
+                    </span>
+                    <button class="btn ghost sm" on:click=move |_| { ctx.refresh_all(); ctx.toast("已刷新", "info"); }>"刷新"</button>
+                    <Show when=move || ctx.is_admin_reactive()>
+                        <button class="btn primary sm" on:click=move |_| ctx.open_job_drawer(None)>"+ 新建任务"</button>
+                    </Show>
+                </header>
+
+                <main class="content">
+                    {move || match ctx.page.get().as_str() {
+                        "activity" => view! { <ActivityPage ctx /> }.into_any(),
+                        "ssh" => view! { <SshPage ctx /> }.into_any(),
+                        "users" => view! { <UsersPage ctx /> }.into_any(),
+                        "settings" => view! { <SettingsPage ctx /> }.into_any(),
+                        _ => view! { <PipelinesPage ctx /> }.into_any(),
+                    }}
+                </main>
+            </div>
+        </div>
+
+        <JobDrawer ctx />
+        <ViewsDrawer ctx />
+        <HistoryDrawer ctx />
+        <TriggerModal ctx />
+        <LogModal ctx />
+        <SshModal ctx />
+        <UserModal ctx />
+        <RoleModal ctx />
+        <NotifyModal ctx />
+        <PasswordModal ctx />
+        <ConfirmModal ctx />
+    }
+}
+
+#[component]
+fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
+    let filtered = move || {
+        let q = ctx.search.get().trim().to_ascii_lowercase();
+        let v = ctx.view.get();
+        let sf = ctx.status_filter.get();
+        ctx.jobs
+            .get()
+            .into_iter()
+            .filter(|item| {
+                if v != "all" && item.job.view_name != v {
+                    return false;
+                }
+                if sf != "all" && job_effective_status(item) != sf {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {}",
+                        item.job.name,
+                        item.job.view_name,
+                        item.job.git_branch,
+                        item.job.description,
+                        job_kind_str(item.job.kind)
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect::<Vec<_>>()
+    };
+
+    view! {
+        <section class="page">
+            <div class="kpi-strip">
+                <div class="kpi-card">
+                    <div class="kpi-label">"总任务数"</div>
+                    <div class="kpi-value">{move || ctx.jobs.get().len()}</div>
+                    <div class="kpi-sub">
+                        {move || {
+                            let list = ctx.jobs.get();
+                            let en = list.iter().filter(|x| x.job.enabled).count();
+                            format!("已启用 {en} · 禁用 {}", list.len() - en)
+                        }}
+                    </div>
+                </div>
+                <div class="kpi-card accent">
+                    <div class="kpi-label">"正在运行 / 队列"</div>
+                    <div class="kpi-value">{move || ctx.health.get().map(|h| h.active_builds).unwrap_or(0)}</div>
+                    <div class="kpi-sub">{move || format!("队列等待 {}", ctx.health.get().map(|h| h.queued_builds).unwrap_or(0))}</div>
+                </div>
+                <div class="kpi-card ok">
+                    <div class="kpi-label">"最近成功率"</div>
+                    <div class="kpi-value">
+                        {move || {
+                            let list = ctx.jobs.get();
+                            let wb: Vec<_> = list.iter().filter_map(|x| x.last_build.as_ref()).collect();
+                            if wb.is_empty() { "—".to_string() } else {
+                                let succ = wb.iter().filter(|b| b.status == BuildStatus::Success).count();
+                                format!("{}%", (succ * 100) / wb.len())
+                            }
+                        }}
+                    </div>
+                    <div class="kpi-sub">"基于最近构建状态"</div>
+                </div>
+                <div class="kpi-card err">
+                    <div class="kpi-label">"失败任务"</div>
+                    <div class="kpi-value">
+                        {move || ctx.jobs.get().iter().filter(|x| x.last_build.as_ref().map(|b| b.status == BuildStatus::Failed).unwrap_or(false)).count()}
+                    </div>
+                    <div class="kpi-sub">"待排查"</div>
+                </div>
+            </div>
+
+            <div class="toolbar">
+                <div class="pill-tabs">
+                    {move || {
+                        let jobs = ctx.jobs.get();
+                        let mut views = vec!["all".to_string()];
+                        views.extend(unique_views(&jobs));
+                        let cur = ctx.view.get();
+                        views.into_iter().map(|v| {
+                            let count = if v == "all" { jobs.len() } else { jobs.iter().filter(|x| x.job.view_name == v).count() };
+                            let active = cur == v;
+                            let v_click = v.clone();
+                            view! {
+                                <button
+                                    class=if active { "pill-tab active" } else { "pill-tab" }
+                                    on:click=move |_| ctx.view.set(v_click.clone())
+                                >
+                                    <span>{v}</span>
+                                    <span class="mono muted">{count}</span>
+                                </button>
+                            }
+                        }).collect_view()
+                    }}
+                </div>
+                <Show when=move || ctx.is_admin_reactive()>
+                    <button class="btn ghost sm" on:click=move |_| ctx.open_views_drawer(None, String::new())>"管理视图"</button>
+                </Show>
+                <div class="spacer"></div>
+                <select
+                    class="select-sm"
+                    prop:value=move || ctx.status_filter.get()
+                    on:change=move |ev| ctx.status_filter.set(event_target_value(&ev))
+                >
+                    <option value="all">"全部状态"</option>
+                    <option value="running">"构建中"</option>
+                    <option value="success">"成功"</option>
+                    <option value="failed">"失败"</option>
+                    <option value="aborted">"已取消"</option>
+                    <option value="idle">"未构建"</option>
+                    <option value="disabled">"已禁用"</option>
+                </select>
+                <div class="seg-group">
+                    <button
+                        class=move || if ctx.layout.get() == "grid" { "seg-btn active" } else { "seg-btn" }
+                        title="卡片视图"
+                        on:click=move |_| { ctx.layout.set("grid".to_string()); local_set("anvil_layout", "grid"); }
+                    >
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                            <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+                            <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+                        </svg>
+                    </button>
+                    <button
+                        class=move || if ctx.layout.get() == "table" { "seg-btn active" } else { "seg-btn" }
+                        title="列表视图"
+                        on:click=move |_| { ctx.layout.set("table".to_string()); local_set("anvil_layout", "table"); }
+                    >
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M4 6h16M4 12h16M4 18h16"/>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            {move || {
+                let list = filtered();
+                if list.is_empty() {
+                    return view! { <div class="job-grid"><div class="empty-state">"没有匹配的任务"</div></div> }.into_any();
+                }
+                let admin = ctx.is_admin_reactive();
+                if ctx.layout.get() == "table" {
+                    view! {
+                        <div class="panel">
+                            <div class="table-wrap">
+                                <table class="data-table">
+                                    <thead>
+                                        <tr>
+                                            <th>"状态"</th><th>"任务名称"</th><th>"视图"</th><th>"类型"</th>
+                                            <th>"分支"</th><th>"最近构建"</th><th>"耗时"</th><th class="right">"操作"</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {list.into_iter().map(|item| {
+                                            let st = job_effective_status(&item);
+                                            let pill = if item.active_build_id.is_some() {
+                                                "构建中".to_string()
+                                            } else if let Some(ref b) = item.last_build {
+                                                format!("#{} {}", b.build_number, status_label(b.status.as_str()))
+                                            } else {
+                                                status_label(st).to_string()
+                                            };
+                                            let j1 = item.job.clone();
+                                            let j2 = item.job.clone();
+                                            let j3 = item.job.clone();
+                                            let j4 = item.job.clone();
+                                            let log_target = item.active_build_id.or_else(|| item.last_build.as_ref().map(|b| b.id));
+                                            let log_num = if item.active_build_id.is_some() { None } else { item.last_build.as_ref().map(|b| b.build_number) };
+                                            let log_name = item.job.name.clone();
+                                            let log_st = st.to_string();
+                                            let desc = item.job.description.clone();
+                                            let vname = item.job.view_name.clone();
+                                            let last_info = item.last_build.as_ref().map(|b| format!("{} · {}", b.triggered_by, fmt_rel_time(&b.created_at.to_rfc3339()))).unwrap_or_else(|| "—".to_string());
+                                            let last_dur = item.last_build.as_ref().map(|b| fmt_duration(b.duration_ms)).unwrap_or_else(|| "—".to_string());
+                                            view! {
+                                                <tr>
+                                                    <td><span class=format!("status-pill {st}")>{pill}</span></td>
+                                                    <td>
+                                                        <div style="font-weight:600;color:var(--text)">{item.job.name.clone()}</div>
+                                                        {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
+                                                    </td>
+                                                    <td>
+                                                        <span
+                                                            class=if admin { "meta-chip editable" } else { "meta-chip" }
+                                                            on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
+                                                        >{vname}</span>
+                                                    </td>
+                                                    <td><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
+                                                    <td class="mono xs">{item.job.git_branch.clone()}</td>
+                                                    <td class="xs muted">{last_info}</td>
+                                                    <td class="mono xs">{last_dur}</td>
+                                                    <td class="right">
+                                                        <div class="row-actions">
+                                                            <button class="btn primary xs" disabled=!item.job.enabled on:click=move |_| ctx.open_trigger(j1.clone())>"构建"</button>
+                                                            {let j_log_id = item.job.id; log_target.map(|bid| view! {
+                                                                <button class="btn ghost xs" on:click=move |_| ctx.open_log(bid, Some(j_log_id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
+                                                            })}
+                                                            <button class="btn ghost xs" on:click=move |_| ctx.open_history(j2.clone())>"历史"</button>
+                                                            {admin.then(|| view! { <button class="btn ghost xs" on:click=move |_| ctx.open_job_drawer(Some(j3.clone()))>"编辑"</button> })}
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            }
+                                        }).collect_view()}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <div class="job-grid">
+                            {list.into_iter().map(|item| {
+                                let st = job_effective_status(&item);
+                                let pill = if item.active_build_id.is_some() {
+                                    "构建中".to_string()
+                                } else if let Some(ref b) = item.last_build {
+                                    format!("#{} {}", b.build_number, status_label(b.status.as_str()))
+                                } else {
+                                    status_label(st).to_string()
+                                };
+                                let j1 = item.job.clone();
+                                let j2 = item.job.clone();
+                                let j3 = item.job.clone();
+                                let j4 = item.job.clone();
+                                let j_log = item.job.clone();
+                                let log_target = item.active_build_id.or_else(|| item.last_build.as_ref().map(|b| b.id));
+                                let log_num = if item.active_build_id.is_some() { None } else { item.last_build.as_ref().map(|b| b.build_number) };
+                                let log_st = st.to_string();
+                                let desc = if !item.job.description.is_empty() {
+                                    item.job.description.clone()
+                                } else {
+                                    item.job.git_url.clone().unwrap_or_else(|| "纯 Shell / 运维脚本".to_string())
+                                };
+                                let last_info = item.last_build.as_ref().map(|b| format!("{} · {}", b.triggered_by, fmt_rel_time(&b.created_at.to_rfc3339()))).unwrap_or_else(|| "尚未执行过构建".to_string());
+                                let last_dur = item.last_build.as_ref().map(|b| fmt_duration(b.duration_ms)).unwrap_or_default();
+                                view! {
+                                    <article class=if item.job.enabled { "job-card" } else { "job-card is-disabled" }>
+                                        <div class="job-card-head">
+                                            <div class="job-title-wrap">
+                                                <div class="job-title" title=item.job.name.clone()>{item.job.name.clone()}</div>
+                                                <div class="job-desc" title=desc.clone()>{desc.clone()}</div>
+                                            </div>
+                                            <span class=format!("status-pill {st}")>{pill}</span>
+                                        </div>
+                                        <div class="job-meta-row">
+                                            <span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span>
+                                            <span
+                                                class=if admin { "meta-chip editable" } else { "meta-chip" }
+                                                on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
+                                            >{item.job.view_name.clone()}</span>
+                                            {item.job.git_url.as_ref().map(|_| view! { <span class="meta-chip">{item.job.git_branch.clone()}</span> })}
+                                            {(!item.job.params.is_empty()).then(|| view! { <span class="meta-chip">{format!("参数 {}", item.job.params.len())}</span> })}
+                                            {item.job.ssh_target_id.map(|_| view! { <span class="meta-chip">"SSH"</span> })}
+                                        </div>
+                                        <div class="job-last-row">
+                                            <span>{last_info}</span>
+                                            <span class="mono">{last_dur}</span>
+                                        </div>
+                                        <div class="job-actions">
+                                            <button class="btn primary sm" disabled=!item.job.enabled on:click=move |_| ctx.open_trigger(j1.clone())>"立即构建"</button>
+                                            {log_target.map(|bid| view! {
+                                                <button class="btn ghost sm" on:click=move |_| ctx.open_log(bid, Some(j_log.id), j_log.name.clone(), log_num, log_st.clone())>"日志"</button>
+                                            })}
+                                            <button class="btn ghost sm" on:click=move |_| ctx.open_history(j2.clone())>"历史"</button>
+                                            <div class="spacer"></div>
+                                            {admin.then(|| view! {
+                                                <button class="icon-btn" title="编辑任务" on:click=move |_| ctx.open_job_drawer(Some(j3.clone()))>
+                                                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8">
+                                                        <path d="M12 20h9M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                                                    </svg>
+                                                </button>
+                                            })}
+                                        </div>
+                                    </article>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }.into_any()
+                }
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn ActivityPage(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <section class="page">
+            <div class="page-head">
+                <div><h2>"全局构建活动"</h2><p class="muted">"最近 60 条构建记录，点击任意行查看实时或历史日志"</p></div>
+                <div class="spacer"></div>
+                <select class="select-sm" prop:value=move || ctx.activity_filter.get() on:change=move |ev| ctx.activity_filter.set(event_target_value(&ev))>
+                    <option value="all">"全部状态"</option>
+                    <option value="running">"运行中"</option>
+                    <option value="queued">"队列中"</option>
+                    <option value="success">"成功"</option>
+                    <option value="failed">"失败"</option>
+                    <option value="aborted">"已取消"</option>
+                </select>
+            </div>
+            <div class="panel">
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>"状态"</th><th>"任务"</th><th>"编号"</th><th>"分支 / 提交"</th><th>"触发来源"</th><th>"耗时"</th><th>"时间"</th><th class="right">"操作"</th></tr></thead>
+                        <tbody>
+                            {move || {
+                                let af = ctx.activity_filter.get();
+                                let q = ctx.search.get().trim().to_ascii_lowercase();
+                                let list: Vec<_> = ctx.builds.get().into_iter().filter(|b| {
+                                    if af != "all" && b.status.as_str() != af { return false; }
+                                    if !q.is_empty() && !format!("{} {} {}", b.job_name, b.git_branch.as_deref().unwrap_or(""), b.triggered_by).to_ascii_lowercase().contains(&q) {
+                                        return false;
+                                    }
+                                    true
+                                }).collect();
+                                if list.is_empty() {
+                                    return view! { <tr><td colspan="8" class="muted" style="text-align:center;padding:28px">"暂无构建活动"</td></tr> }.into_any();
+                                }
+                                list.into_iter().map(|b| {
+                                    let bid = b.id;
+                                    let jid = b.job_id;
+                                    let jname = b.job_name.clone();
+                                    let bnum = b.build_number;
+                                    let st = b.status.as_str().to_string();
+                                    let br = b.git_branch.clone().unwrap_or_else(|| "—".to_string());
+                                    view! {
+                                        <tr class="clickable" on:click=move |_| ctx.open_log(bid, Some(jid), jname.clone(), Some(bnum), st.clone())>
+                                            <td><span class=format!("status-pill {}", b.status.as_str())>{status_label(b.status.as_str())}</span></td>
+                                            <td style="font-weight:600;color:var(--text)">{b.job_name.clone()}</td>
+                                            <td class="mono">{format!("#{bnum}")}</td>
+                                            <td class="mono xs">{br}</td>
+                                            <td class="xs">{format!("{} ({})", b.triggered_by, b.trigger_source)}</td>
+                                            <td class="mono xs">{fmt_duration(b.duration_ms)}</td>
+                                            <td class="xs muted">{fmt_rel_time(&b.created_at.to_rfc3339())}</td>
+                                            <td class="right"><button class="btn ghost xs">"日志"</button></td>
+                                        </tr>
+                                    }
+                                }).collect_view().into_any()
+                            }}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn SshPage(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <section class="page">
+            <div class="page-head">
+                <div><h2>"SSH 发布目标"</h2><p class="muted">"远程发布主机清单"</p></div>
+                <div class="spacer"></div>
+                <button class="btn primary sm" on:click=move |_| ctx.ssh_modal_open.set(true)>"+ 添加 SSH 目标"</button>
+            </div>
+            <div class="panel">
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>"名称"</th><th>"主机"</th><th>"端口"</th><th>"用户"</th><th>"私钥路径"</th><th>"远程目录"</th><th class="right">"操作"</th></tr></thead>
+                        <tbody>
+                            {move || {
+                                let list = ctx.ssh_targets.get();
+                                if list.is_empty() {
+                                    return view! { <tr><td colspan="7" class="muted" style="text-align:center;padding:28px">"暂无 SSH 目标"</td></tr> }.into_any();
+                                }
+                                list.into_iter().map(|t| {
+                                    let id = t.id;
+                                    view! {
+                                        <tr>
+                                            <td style="font-weight:600;color:var(--text)">{t.name}</td>
+                                            <td class="mono">{t.host}</td>
+                                            <td class="mono">{t.port}</td>
+                                            <td class="mono">{t.username}</td>
+                                            <td class="mono xs">{t.key_path.unwrap_or_else(|| "—".to_string())}</td>
+                                            <td class="mono xs">{t.remote_dir}</td>
+                                            <td class="right">
+                                                <button class="btn danger xs" on:click=move |_| {
+                                                    ctx.confirm("删除 SSH 目标", "确认删除该 SSH 目标？", "删除", true, move || {
+                                                        let tok = ctx.token.get_untracked();
+                                                        spawn_local(async move {
+                                                            match send_empty("DELETE", &format!("/api/admin/ssh-targets/{id}"), &tok, None).await {
+                                                                Ok(()) => { ctx.toast("已删除 SSH 目标", "ok"); ctx.load_ssh(); }
+                                                                Err(e) => ctx.toast(e, "err"),
+                                                            }
+                                                        });
+                                                    });
+                                                }>"删除"</button>
+                                            </td>
+                                        </tr>
+                                    }
+                                }).collect_view().into_any()
+                            }}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn UsersPage(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <section class="page">
+            <div class="page-head">
+                <div><h2>"用户与 RBAC 角色"</h2><p class="muted">"精细控制普通用户与管理员的任务可见性和构建权限"</p></div>
+                <div class="spacer"></div>
+                <button class="btn ghost sm" on:click=move |_| { ctx.editing_role.set(None); ctx.role_modal_open.set(true); }>"+ 新增/更新角色"</button>
+                <button class="btn primary sm" on:click=move |_| { ctx.editing_user.set(None); ctx.user_modal_open.set(true); }>"+ 新建用户"</button>
+            </div>
+            <div class="two-col">
+                <div class="panel">
+                    <div class="panel-head"><strong>"用户列表"</strong></div>
+                    <div class="table-wrap">
+                        <table class="data-table">
+                            <thead><tr><th>"用户名"</th><th>"系统角色"</th><th>"RBAC 组"</th><th>"状态"</th><th class="right">"操作"</th></tr></thead>
+                            <tbody>
+                                {move || ctx.users.get().into_iter().map(|u| {
+                                    let id = u.id;
+                                    let u_edit = u.clone();
+                                    view! {
+                                        <tr>
+                                            <td style="font-weight:600;color:var(--text)">{u.username}</td>
+                                            <td><span class="meta-chip">{u.role.as_str()}</span></td>
+                                            <td class="xs">{u.access_roles.into_iter().map(|r| view! { <span class="meta-chip">{r}</span> }).collect_view()}</td>
+                                            <td><span class=if u.disabled { "status-pill disabled" } else { "status-pill success" }>{if u.disabled { "禁用" } else { "正常" }}</span></td>
+                                            <td class="right">
+                                                <div class="row-actions">
+                                                    <button class="btn ghost xs" on:click=move |_| { ctx.editing_user.set(Some(u_edit.clone())); ctx.user_modal_open.set(true); }>"编辑"</button>
+                                                    <button class="btn danger xs" on:click=move |_| {
+                                                        ctx.confirm("删除用户", "确认删除该用户？该操作不可恢复。", "删除", true, move || {
+                                                            let tok = ctx.token.get_untracked();
+                                                            spawn_local(async move {
+                                                                match send_empty("DELETE", &format!("/api/admin/users/{id}"), &tok, None).await {
+                                                                    Ok(()) => { ctx.toast("用户已删除", "ok"); ctx.load_users_and_roles(); }
+                                                                    Err(e) => ctx.toast(e, "err"),
+                                                                }
+                                                            });
+                                                        });
+                                                    }>"删除"</button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    }
+                                }).collect_view()}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="panel">
+                    <div class="panel-head"><strong>"RBAC 角色规则"</strong></div>
+                    <div class="table-wrap">
+                        <table class="data-table">
+                            <thead><tr><th>"角色名"</th><th>"任务匹配正则"</th><th>"权限"</th><th>"命中数"</th><th class="right">"操作"</th></tr></thead>
+                            <tbody>
+                                {move || {
+                                    let jobs = ctx.jobs.get();
+                                    ctx.roles.get().into_iter().map(|r| {
+                                        let r_edit = r.clone();
+                                        let perms = [
+                                            if r.can_build { "构建" } else { "" },
+                                            if r.can_cancel { "取消" } else { "" },
+                                            if r.can_edit { "编辑" } else { "" },
+                                        ].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+                                        let hits = match count_pattern_matches(&r.job_pattern, &jobs) {
+                                            Ok(n) => n.to_string(),
+                                            Err(e) => e.to_string(),
+                                        };
+                                        view! {
+                                            <tr>
+                                                <td style="font-weight:600;color:var(--text)">{r.name}</td>
+                                                <td class="mono xs">{r.job_pattern}</td>
+                                                <td class="xs">{if perms.is_empty() { "只读".to_string() } else { perms }}</td>
+                                                <td class="mono xs">{hits}</td>
+                                                <td class="right"><button class="btn ghost xs" on:click=move |_| { ctx.editing_role.set(Some(r_edit.clone())); ctx.role_modal_open.set(true); }>"编辑"</button></td>
+                                            </tr>
+                                        }
+                                    }).collect_view()
+                                }}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn SettingsPage(ctx: AppCtx) -> impl IntoView {
+    let import_path = RwSignal::new("/data/jenkins".to_string());
+    let import_overwrite = RwSignal::new(false);
+
+    view! {
+        <section class="page">
+            <div class="page-head">
+                <div><h2>"通知与导入"</h2><p class="muted">"管理多通知渠道（企业微信 / 通用 Webhook），每个任务可按需选择推送目标"</p></div>
+                <div class="spacer"></div>
+                <button class="btn primary sm" on:click=move |_| { ctx.editing_channel.set(None); ctx.notify_modal_open.set(true); }>"+ 添加通知渠道"</button>
+            </div>
+            <div class="panel" style="margin-bottom:14px">
+                <div class="panel-head"><strong>"通知渠道列表"</strong><span class="muted xs">"任务未指定渠道时自动使用已启用的默认渠道"</span></div>
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>"名称"</th><th>"类型"</th><th>"Webhook 地址"</th><th>"默认"</th><th>"状态"</th><th class="right">"操作"</th></tr></thead>
+                        <tbody>
+                            {move || {
+                                let list = ctx.notify_channels.get();
+                                if list.is_empty() {
+                                    return view! { <tr><td colspan="6" class="muted" style="text-align:center;padding:24px">"暂无通知渠道"</td></tr> }.into_any();
+                                }
+                                list.into_iter().map(|c| {
+                                    let id = c.id;
+                                    let c_edit = c.clone();
+                                    view! {
+                                        <tr>
+                                            <td style="font-weight:600;color:var(--text)">{c.name}</td>
+                                            <td><span class="meta-chip">{c.kind.as_str()}</span></td>
+                                            <td class="mono xs table-desc" title=c.webhook_url.clone()>{c.webhook_url.clone()}</td>
+                                            <td>{if c.is_default { view! { <span class="status-pill running">"默认"</span> }.into_any() } else { view! { <span class="muted xs">"—"</span> }.into_any() }}</td>
+                                            <td><span class=if c.enabled { "status-pill success" } else { "status-pill disabled" }>{if c.enabled { "启用" } else { "停用" }}</span></td>
+                                            <td class="right">
+                                                <div class="row-actions">
+                                                    <button class="btn ghost xs" on:click=move |_| {
+                                                        let tok = ctx.token.get_untracked();
+                                                        spawn_local(async move {
+                                                            match send_empty("POST", &format!("/api/admin/notify-channels/{id}/test"), &tok, None).await {
+                                                                Ok(()) => ctx.toast("测试消息已发送", "ok"),
+                                                                Err(e) => ctx.toast(e, "err"),
+                                                            }
+                                                        });
+                                                    }>"测试"</button>
+                                                    <button class="btn ghost xs" on:click=move |_| { ctx.editing_channel.set(Some(c_edit.clone())); ctx.notify_modal_open.set(true); }>"编辑"</button>
+                                                    <button class="btn danger xs" on:click=move |_| {
+                                                        ctx.confirm("删除渠道", "确认删除该通知渠道？", "删除", true, move || {
+                                                            let tok = ctx.token.get_untracked();
+                                                            spawn_local(async move {
+                                                                match send_empty("DELETE", &format!("/api/admin/notify-channels/{id}"), &tok, None).await {
+                                                                    Ok(()) => { ctx.toast("通知渠道已删除", "ok"); ctx.load_settings(); }
+                                                                    Err(e) => ctx.toast(e, "err"),
+                                                                }
+                                                            });
+                                                        });
+                                                    }>"删除"</button>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    }
+                                }).collect_view().into_any()
+                            }}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="two-col">
+                <form class="panel form-pad" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let cfg = ctx.wechat_cfg.get_untracked();
+                    let tok = ctx.token.get_untracked();
+                    spawn_local(async move {
+                        let raw = serde_json::to_string(&cfg).unwrap_or_default();
+                        match send_empty("PUT", "/api/admin/wechat", &tok, Some(raw)).await {
+                            Ok(()) => ctx.toast("基础设置已保存", "ok"),
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="panel-head flush"><strong>"全局基础设置（兼容旧默认企微）"</strong></div>
+                    <label class="switch-row">
+                        <input type="checkbox" prop:checked=move || ctx.wechat_cfg.get().enabled on:change=move |ev| ctx.wechat_cfg.update(|c| c.enabled = event_target_checked(&ev)) />
+                        <span>"无默认渠道时启用旧版默认企微 Webhook"</span>
+                    </label>
+                    <div class="field">
+                        <label>"旧版默认 Webhook URL"</label>
+                        <input type="url" prop:value=move || ctx.wechat_cfg.get().default_webhook on:input=move |ev| ctx.wechat_cfg.update(|c| c.default_webhook = event_target_value(&ev)) />
+                    </div>
+                    <div class="field">
+                        <label>"控制台公网访问地址"</label>
+                        <input type="url" placeholder=origin() prop:value=move || ctx.wechat_cfg.get().public_base_url on:input=move |ev| ctx.wechat_cfg.update(|c| c.public_base_url = event_target_value(&ev)) />
+                    </div>
+                    <div class="form-actions"><button type="submit" class="btn primary">"保存基础设置"</button></div>
+                </form>
+
+                <form class="panel form-pad" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let req = ImportJenkinsRequest {
+                        jenkins_home: import_path.get_untracked().trim().to_string(),
+                        overwrite: import_overwrite.get_untracked(),
+                    };
+                    let tok = ctx.token.get_untracked();
+                    ctx.import_result.set(Some("正在扫描并导入 Jenkins 任务...".to_string()));
+                    spawn_local(async move {
+                        match send_json::<_, ImportJenkinsResponse>("POST", "/api/admin/import-jenkins", &tok, &req).await {
+                            Ok(res) => {
+                                let summary = format!("导入完成：成功 {} · 跳过 {} · 错误 {}", res.imported.len(), res.skipped.len(), res.errors.len());
+                                ctx.import_result.set(Some(summary.clone()));
+                                ctx.toast(summary, "ok");
+                                ctx.refresh_core();
+                            }
+                            Err(e) => {
+                                ctx.import_result.set(Some(format!("导入失败：{e}")));
+                                ctx.toast(e, "err");
+                            }
+                        }
+                    });
+                }>
+                    <div class="panel-head flush"><strong>"从 Jenkins 导入 Freestyle 任务"</strong></div>
+                    <p class="muted sm">"读取服务器本地 JENKINS_HOME/jobs/*/config.xml 并自动解析 Git 分支、Maven 参数、Shell 脚本与保留策略。"</p>
+                    <div class="field">
+                        <label>"JENKINS_HOME 路径"</label>
+                        <input type="text" required prop:value=move || import_path.get() on:input=move |ev| import_path.set(event_target_value(&ev)) />
+                    </div>
+                    <label class="switch-row">
+                        <input type="checkbox" prop:checked=move || import_overwrite.get() on:change=move |ev| import_overwrite.set(event_target_checked(&ev)) />
+                        <span>"覆盖已存在的同名任务"</span>
+                    </label>
+                    <div class="form-actions"><button type="submit" class="btn primary">"开始导入"</button></div>
+                    {move || ctx.import_result.get().map(|msg| view! { <div class="import-result">{msg}</div> })}
+                </form>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn JobDrawer(ctx: AppCtx) -> impl IntoView {
+    let on_save = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let draft = ctx.job_draft.get_untracked();
+        let req = draft.to_request();
+        let tok = ctx.token.get_untracked();
+        spawn_local(async move {
+            let res: Result<Job, String> = if let Some(id) = draft.id {
+                send_json("PUT", &format!("/api/jobs/{id}"), &tok, &req).await
+            } else {
+                send_json("POST", "/api/jobs", &tok, &req).await
+            };
+            match res {
+                Ok(_) => {
+                    ctx.toast("任务已保存", "ok");
+                    ctx.job_snapshot.set(String::new());
+                    ctx.job_drawer_open.set(false);
+                    ctx.refresh_core();
+                }
+                Err(e) => ctx.toast(e, "err"),
+            }
+        });
+    };
+
+    view! {
+        <Show when=move || ctx.job_drawer_open.get()>
+            <div class="drawer-backdrop">
+                <form class="drawer wide" on:submit=on_save>
+                    <div class="drawer-head">
+                        <div>
+                            <strong>{move || if let Some(_) = ctx.job_draft.get().id { format!("编辑任务 · {}", ctx.job_draft.get().name) } else { "新建任务".to_string() }}</strong>
+                            <div class="muted xs">"配置流水线源码、构建脚本与多渠道通知"</div>
+                        </div>
+                        <div class="spacer"></div>
+                        <Show when=move || ctx.job_draft.get().id.is_some()>
+                            <button type="button" class="btn danger sm" on:click=move |_| {
+                                if let Some(id) = ctx.job_draft.get_untracked().id {
+                                    ctx.confirm("删除任务", "确定删除该任务？该操作不可恢复。", "删除", true, move || {
+                                        let tok = ctx.token.get_untracked();
+                                        spawn_local(async move {
+                                            match send_empty("DELETE", &format!("/api/jobs/{id}"), &tok, None).await {
+                                                Ok(()) => {
+                                                    ctx.toast("任务已删除", "ok");
+                                                    ctx.job_snapshot.set(String::new());
+                                                    ctx.job_drawer_open.set(false);
+                                                    ctx.refresh_core();
+                                                }
+                                                Err(e) => ctx.toast(e, "err"),
+                                            }
+                                        });
+                                    });
+                                }
+                            }>"删除任务"</button>
+                        </Show>
+                        <button type="button" class="icon-btn" on:click=move |_| ctx.request_close_job_drawer()>"✕"</button>
+                    </div>
+                    <div class="drawer-body">
+                        <div class="form-section">
+                            <div class="section-title">"基础信息"</div>
+                            <div class="form-grid">
+                                <div class="field"><label>"任务名称 *"</label><input required prop:value=move || ctx.job_draft.get().name on:input=move |ev| ctx.job_draft.update(|d| d.name = event_target_value(&ev)) /></div>
+                                <div class="field">
+                                    <label>"所属视图"</label>
+                                    <input prop:value=move || ctx.job_draft.get().view_name on:input=move |ev| ctx.job_draft.update(|d| d.view_name = event_target_value(&ev)) />
+                                    <div class="quick-chips">
+                                        {move || unique_views(&ctx.jobs.get()).into_iter().map(|v| {
+                                            let vc = v.clone();
+                                            view! { <button type="button" class="quick-chip" on:click=move |_| ctx.job_draft.update(|d| d.view_name = vc.clone())>{v}</button> }
+                                        }).collect_view()}
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>"任务类型"</label>
+                                    <select prop:value=move || ctx.job_draft.get().kind.as_str() on:change=move |ev| ctx.job_draft.update(|d| d.kind = JobKind::parse(&event_target_value(&ev)))>
+                                        <option value="maven">"Maven 微服务"</option>
+                                        <option value="frontend">"Frontend / Node / 小程序"</option>
+                                        <option value="shell">"Shell 运维脚本"</option>
+                                    </select>
+                                </div>
+                                <div class="field"><label>"状态"</label><label class="switch-row compact"><input type="checkbox" prop:checked=move || ctx.job_draft.get().enabled on:change=move |ev| ctx.job_draft.update(|d| d.enabled = event_target_checked(&ev)) /><span>"启用该任务"</span></label></div>
+                                <div class="field full"><label>"描述备注"</label><input prop:value=move || ctx.job_draft.get().description on:input=move |ev| ctx.job_draft.update(|d| d.description = event_target_value(&ev)) /></div>
+                            </div>
+                        </div>
+
+                        <div class="form-section">
+                            <div class="section-title">"源码与构建"</div>
+                            <div class="form-grid">
+                                <div class="field full"><label>"Git 仓库地址"</label><input prop:value=move || ctx.job_draft.get().git_url on:input=move |ev| ctx.job_draft.update(|d| d.git_url = event_target_value(&ev)) /></div>
+                                <div class="field"><label>"默认分支"</label><input prop:value=move || ctx.job_draft.get().git_branch on:input=move |ev| ctx.job_draft.update(|d| d.git_branch = event_target_value(&ev)) /></div>
+                                <div class="field">
+                                    <label>"SSH 发布目标"</label>
+                                    <select prop:value=move || ctx.job_draft.get().ssh_target_id on:change=move |ev| ctx.job_draft.update(|d| d.ssh_target_id = event_target_value(&ev))>
+                                        <option value="">"不发布到远程 SSH"</option>
+                                        {move || ctx.ssh_targets.get().into_iter().map(|t| view! { <option value=t.id.to_string()>{format!("{} ({}:{})", t.name, t.host, t.port)}</option> }).collect_view()}
+                                    </select>
+                                </div>
+                                <div class="field full"><label>"Maven 参数（可选）"</label><input prop:value=move || ctx.job_draft.get().maven_args on:input=move |ev| ctx.job_draft.update(|d| d.maven_args = event_target_value(&ev)) /></div>
+                                <div class="field full"><label>"Shell 构建脚本 *"</label><textarea class="code-input" rows="10" required prop:value=move || ctx.job_draft.get().shell_script on:input=move |ev| ctx.job_draft.update(|d| d.shell_script = event_target_value(&ev))></textarea></div>
+                            </div>
+                        </div>
+
+                        <div class="form-section">
+                            <div class="section-title-row">
+                                <span class="section-title">"构建参数"</span>
+                                <button type="button" class="btn ghost xs" on:click=move |_| ctx.job_draft.update(|d| d.params.push(JobParam { name: String::new(), default_value: String::new(), description: String::new() }))>"+ 添加参数"</button>
+                            </div>
+                            <div class="params-editor">
+                                {move || (0..ctx.job_draft.get().params.len()).map(|idx| view! {
+                                    <div class="param-row">
+                                        <input placeholder="参数名" prop:value=move || ctx.job_draft.get().params.get(idx).map(|p| p.name.clone()).unwrap_or_default() on:input=move |ev| ctx.job_draft.update(|d| if let Some(p) = d.params.get_mut(idx) { p.name = event_target_value(&ev); }) />
+                                        <input placeholder="默认值" prop:value=move || ctx.job_draft.get().params.get(idx).map(|p| p.default_value.clone()).unwrap_or_default() on:input=move |ev| ctx.job_draft.update(|d| if let Some(p) = d.params.get_mut(idx) { p.default_value = event_target_value(&ev); }) />
+                                        <input placeholder="说明" prop:value=move || ctx.job_draft.get().params.get(idx).map(|p| p.description.clone()).unwrap_or_default() on:input=move |ev| ctx.job_draft.update(|d| if let Some(p) = d.params.get_mut(idx) { p.description = event_target_value(&ev); }) />
+                                        <button type="button" class="icon-btn" on:click=move |_| ctx.job_draft.update(|d| if idx < d.params.len() { d.params.remove(idx); })>"✕"</button>
+                                    </div>
+                                }).collect_view()}
+                            </div>
+                        </div>
+
+                        <div class="form-section">
+                            <div class="section-title">"保留策略与通知"</div>
+                            <div class="form-grid three">
+                                <div class="field"><label>"保留天数"</label><input type="number" prop:value=move || ctx.job_draft.get().days_to_keep.to_string() on:input=move |ev| ctx.job_draft.update(|d| d.days_to_keep = event_target_value(&ev).parse().unwrap_or(7)) /></div>
+                                <div class="field"><label>"保留份数"</label><input type="number" prop:value=move || ctx.job_draft.get().num_to_keep.to_string() on:input=move |ev| ctx.job_draft.update(|d| d.num_to_keep = event_target_value(&ev).parse().unwrap_or(10)) /></div>
+                                <div class="field"><label>"超时秒数"</label><input type="number" prop:value=move || ctx.job_draft.get().timeout_secs.to_string() on:input=move |ev| ctx.job_draft.update(|d| d.timeout_secs = event_target_value(&ev).parse().unwrap_or(1800)) /></div>
+                                <div class="field full"><label class="switch-row compact"><input type="checkbox" prop:checked=move || ctx.job_draft.get().wx_notify on:change=move |ev| ctx.job_draft.update(|d| d.wx_notify = event_target_checked(&ev)) /><span>"构建完成后发送通知"</span></label></div>
+                                <div class="field full">
+                                    <label>"指定通知渠道（可多选；都不勾选则使用默认渠道）"</label>
+                                    <div class="channel-picker">
+                                        {move || {
+                                            let channels = ctx.notify_channels.get();
+                                            if channels.is_empty() {
+                                                return view! { <span class="muted xs">"暂无通知渠道，请在「系统管理 → 通知与导入」中添加"</span> }.into_any();
+                                            }
+                                            channels.into_iter().map(|c| {
+                                                let cid = c.id;
+                                                view! {
+                                                    <label class="channel-opt">
+                                                        <input type="checkbox" class="chk-dark"
+                                                            prop:checked=move || ctx.job_draft.get().notify_channel_ids.contains(&cid)
+                                                            on:change=move |ev| ctx.job_draft.update(|d| {
+                                                                if event_target_checked(&ev) { d.notify_channel_ids.insert(cid); } else { d.notify_channel_ids.remove(&cid); }
+                                                            })
+                                                        />
+                                                        <span>{c.name}</span>
+                                                        <span class="muted xs">{c.kind.as_str()}</span>
+                                                    </label>
+                                                }
+                                            }).collect_view().into_any()
+                                        }}
+                                    </div>
+                                </div>
+                                <div class="field full"><label>"任务独立企微 Webhook（可选）"</label><input type="url" prop:value=move || ctx.job_draft.get().wx_webhook on:input=move |ev| ctx.job_draft.update(|d| d.wx_webhook = event_target_value(&ev)) /></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="drawer-foot">
+                        <button type="button" class="btn ghost" on:click=move |_| ctx.request_close_job_drawer()>"取消"</button>
+                        <button type="submit" class="btn primary">"保存任务"</button>
+                    </div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn ViewsDrawer(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <Show when=move || ctx.views_drawer_open.get()>
+            <div class="drawer-backdrop">
+                <div class="drawer wide">
+                    <div class="drawer-head">
+                        <div><strong>"管理视图与批量归类"</strong><div class="muted xs">"重命名、删除视图或勾选任务批量移动"</div></div>
+                        <div class="spacer"></div>
+                        <button type="button" class="icon-btn" on:click=move |_| ctx.views_drawer_open.set(false)>"✕"</button>
+                    </div>
+                    <div class="drawer-body">
+                        <div class="form-section">
+                            <div class="section-title">"现有视图"</div>
+                            <div class="views-list">
+                                {move || {
+                                    let jobs = ctx.jobs.get();
+                                    unique_views(&jobs).into_iter().map(|v| {
+                                        let count = jobs.iter().filter(|x| x.job.view_name == v).count();
+                                        let edit_val = RwSignal::new(v.clone());
+                                        let from_r = v.clone();
+                                        let from_d = v.clone();
+                                        view! {
+                                            <div class="view-rename-row">
+                                                <input type="text" prop:value=move || edit_val.get() on:input=move |ev| edit_val.set(event_target_value(&ev)) />
+                                                <span class="muted xs mono">{format!("{count} 个任务")}</span>
+                                                <button type="button" class="btn ghost xs" on:click=move |_| {
+                                                    let to = edit_val.get_untracked().trim().to_string();
+                                                    let from = from_r.clone();
+                                                    if to.is_empty() || to == from { return; }
+                                                    let tok = ctx.token.get_untracked();
+                                                    spawn_local(async move {
+                                                        let req = RenameViewRequest { from: from.clone(), to: to.clone() };
+                                                        match send_json::<_, serde_json::Value>("POST", "/api/admin/views/rename", &tok, &req).await {
+                                                            Ok(_) => {
+                                                                ctx.toast(format!("已重命名为「{to}」"), "ok");
+                                                                if ctx.view.get_untracked() == from { ctx.view.set(to); }
+                                                                ctx.refresh_core();
+                                                            }
+                                                            Err(e) => ctx.toast(e, "err"),
+                                                        }
+                                                    });
+                                                }>"重命名"</button>
+                                                <button type="button" class="btn danger xs" on:click=move |_| {
+                                                    let from = from_d.clone();
+                                                    let fallback = if from == "ungrouped" { "ops" } else { "ungrouped" }.to_string();
+                                                    let msg = format!("确定删除视图「{from}」？该视图下的 {count} 个任务将移至「{fallback}」。");
+                                                    ctx.confirm("删除视图", msg, "删除视图", true, move || {
+                                                        let tok = ctx.token.get_untracked();
+                                                        spawn_local(async move {
+                                                            let req = RenameViewRequest { from: from.clone(), to: fallback.clone() };
+                                                            match send_json::<_, serde_json::Value>("POST", "/api/admin/views/rename", &tok, &req).await {
+                                                                Ok(_) => {
+                                                                    ctx.toast(format!("已删除视图「{from}」"), "ok");
+                                                                    if ctx.view.get_untracked() == from { ctx.view.set("all".to_string()); }
+                                                                    ctx.refresh_core();
+                                                                }
+                                                                Err(e) => ctx.toast(e, "err"),
+                                                            }
+                                                        });
+                                                    });
+                                                }>"删除"</button>
+                                            </div>
+                                        }
+                                    }).collect_view()
+                                }}
+                            </div>
+                        </div>
+                        <div class="form-section">
+                            <div class="section-title-row">
+                                <span class="section-title">"批量移动任务视图"</span>
+                                <span class="muted xs mono">{move || format!("已选 {} 个", ctx.batch_selected.get().len())}</span>
+                            </div>
+                            <div class="batch-bar">
+                                <input type="text" placeholder="目标视图名" prop:value=move || ctx.batch_target_view.get() on:input=move |ev| ctx.batch_target_view.set(event_target_value(&ev)) />
+                                <button type="button" class="btn ghost sm" on:click=move |_| {
+                                    let all_ids: BTreeSet<Uuid> = ctx.jobs.get_untracked().into_iter().map(|x| x.job.id).collect();
+                                    let cur = ctx.batch_selected.get_untracked();
+                                    if cur.len() == all_ids.len() { ctx.batch_selected.set(BTreeSet::new()); } else { ctx.batch_selected.set(all_ids); }
+                                }>"全选"</button>
+                                <button type="button" class="btn primary sm" on:click=move |_| {
+                                    let view_name = ctx.batch_target_view.get_untracked().trim().to_string();
+                                    let job_ids: Vec<Uuid> = ctx.batch_selected.get_untracked().into_iter().collect();
+                                    if view_name.is_empty() { ctx.toast("请输入目标视图名称", "err"); return; }
+                                    if job_ids.is_empty() { ctx.toast("请先勾选至少一个任务", "err"); return; }
+                                    let tok = ctx.token.get_untracked();
+                                    spawn_local(async move {
+                                        let req = BatchViewRequest { job_ids, view_name: view_name.clone() };
+                                        match send_json::<_, serde_json::Value>("POST", "/api/admin/jobs/batch-view", &tok, &req).await {
+                                            Ok(_) => {
+                                                ctx.toast(format!("已移动至「{view_name}」"), "ok");
+                                                ctx.batch_selected.set(BTreeSet::new());
+                                                ctx.refresh_core();
+                                            }
+                                            Err(e) => ctx.toast(e, "err"),
+                                        }
+                                    });
+                                }>"批量移动"</button>
+                            </div>
+                            <div class="batch-jobs-list">
+                                {move || ctx.jobs.get().into_iter().map(|item| {
+                                    let jid = item.job.id;
+                                    view! {
+                                        <label class="batch-job-item">
+                                            <input type="checkbox" class="chk-dark"
+                                                prop:checked=move || ctx.batch_selected.get().contains(&jid)
+                                                on:change=move |ev| ctx.batch_selected.update(|set| {
+                                                    if event_target_checked(&ev) { set.insert(jid); } else { set.remove(&jid); }
+                                                })
+                                            />
+                                            <span class="batch-job-name">{item.job.name}</span>
+                                            <span class="meta-chip">{item.job.view_name}</span>
+                                        </label>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn HistoryDrawer(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <Show when=move || ctx.history_open.get()>
+            <div class="drawer-backdrop" on:click=move |ev| {
+                if ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|el| el.class_name().contains("drawer-backdrop")).unwrap_or(false) {
+                    ctx.history_open.set(false);
+                }
+            }>
+                <div class="drawer">
+                    <div class="drawer-head">
+                        <div>
+                            <strong>{move || ctx.history_job.get().map(|j| format!("构建历史 · {}", j.name)).unwrap_or_default()}</strong>
+                            <div class="muted xs">{move || ctx.history_job.get().map(|j| format!("{} · {}", j.view_name, j.git_branch)).unwrap_or_default()}</div>
+                        </div>
+                        <div class="spacer"></div>
+                        <button class="btn primary sm" on:click=move |_| {
+                            if let Some(j) = ctx.history_job.get_untracked() {
+                                ctx.history_open.set(false);
+                                ctx.open_trigger(j);
+                            }
+                        }>"触发构建"</button>
+                        <button type="button" class="icon-btn" on:click=move |_| ctx.history_open.set(false)>"✕"</button>
+                    </div>
+                    <div class="drawer-body flush">
+                        <div class="history-list">
+                            {move || {
+                                let list = ctx.history_builds.get();
+                                if list.is_empty() {
+                                    return view! { <div class="log-empty">"暂无构建记录"</div> }.into_any();
+                                }
+                                list.into_iter().map(|b| {
+                                    let bid = b.id;
+                                    let jid = b.job_id;
+                                    let jname = b.job_name.clone();
+                                    let bnum = b.build_number;
+                                    let st = b.status.as_str().to_string();
+                                    view! {
+                                        <div class="history-item" on:click=move |_| ctx.open_log(bid, Some(jid), jname.clone(), Some(bnum), st.clone())>
+                                            <span class=format!("status-pill {}", b.status.as_str())>{status_label(b.status.as_str())}</span>
+                                            <div class="history-main">
+                                                <div class="history-title"><span class="mono">{format!("#{bnum}")}</span><span class="muted xs">{b.git_branch.unwrap_or_default()}</span></div>
+                                                <div class="history-meta">{format!("{} ({}) · {} · {}", b.triggered_by, b.trigger_source, fmt_rel_time(&b.created_at.to_rfc3339()), fmt_duration(b.duration_ms))}</div>
+                                            </div>
+                                            <span class="muted xs">"查看日志 ›"</span>
+                                        </div>
+                                    }
+                                }).collect_view().into_any()
+                            }}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn TriggerModal(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <Show when=move || ctx.trigger_job.get().is_some()>
+            <div class="modal">
+                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let Some(job) = ctx.trigger_job.get_untracked() else { return; };
+                    let branch = ctx.trigger_branch.get_untracked().trim().to_string();
+                    let req = TriggerBuildRequest {
+                        params: ctx.trigger_params.get_untracked(),
+                        git_branch: if branch.is_empty() { None } else { Some(branch) },
+                    };
+                    let tok = ctx.token.get_untracked();
+                    spawn_local(async move {
+                        match send_json::<_, TriggerBuildResponse>("POST", &format!("/api/jobs/{}/build", job.id), &tok, &req).await {
+                            Ok(resp) => {
+                                ctx.trigger_job.set(None);
+                                ctx.toast(format!("已触发 {} #{}", job.name, resp.build.build_number), "ok");
+                                ctx.open_log(resp.build.id, Some(job.id), job.name, Some(resp.build.build_number), resp.build.status.as_str().to_string());
+                                ctx.refresh_core();
+                            }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head">
+                        <div><strong>{move || ctx.trigger_job.get().map(|j| format!("构建 · {}", j.name)).unwrap_or_default()}</strong><div class="muted xs">"可临时覆盖分支或调整参数"</div></div>
+                        <div class="spacer"></div>
+                        <button type="button" class="icon-btn" on:click=move |_| ctx.trigger_job.set(None)>"✕"</button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="field"><label>"Git 分支"</label><input prop:value=move || ctx.trigger_branch.get() on:input=move |ev| ctx.trigger_branch.set(event_target_value(&ev)) /></div>
+                        <div class="params-inputs">
+                            {move || ctx.trigger_job.get().map(|j| j.params.into_iter().map(|p| {
+                                let pname = p.name.clone();
+                                let pset = p.name.clone();
+                                view! {
+                                    <div class="field">
+                                        <label>{p.name.clone()}</label>
+                                        <input prop:value=move || ctx.trigger_params.get().get(&pname).cloned().unwrap_or_default() on:input=move |ev| ctx.trigger_params.update(|m| { m.insert(pset.clone(), event_target_value(&ev)); }) />
+                                    </div>
+                                }
+                            }).collect_view())}
+                        </div>
+                    </div>
+                    <div class="modal-foot">
+                        <button type="button" class="btn ghost" on:click=move |_| ctx.trigger_job.set(None)>"取消"</button>
+                        <button type="submit" class="btn primary">"立即开始构建"</button>
+                    </div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn LogModal(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <Show when=move || ctx.log_open.get()>
+            <div class="modal">
+                <div class=move || if ctx.log_fullscreen.get() { "modal-panel log-panel fullscreen" } else { "modal-panel log-panel" }>
+                    <div class="log-head">
+                        <div class="log-head-left">
+                            <span class=move || format!("status-pill {}", ctx.log_status.get())>{move || status_label(&ctx.log_status.get())}</span>
+                            <strong class="log-title">
+                                {move || format!("{}{}", ctx.log_job_name.get(), ctx.log_build_num.get().map(|n| format!(" #{n}")).unwrap_or_default())}
+                            </strong>
+                            <span class="muted xs mono">{move || ctx.log_meta.get()}</span>
+                        </div>
+                        <div class="log-head-actions">
+                            <Show when=move || ctx.log_job_id.get().is_some()>
+                                <button class="btn ghost sm" on:click=move |_| {
+                                    if let Some(jid) = ctx.log_job_id.get_untracked()
+                                        && let Some(item) = ctx.jobs.get_untracked().into_iter().find(|x| x.job.id == jid)
+                                    {
+                                        ctx.close_log();
+                                        ctx.open_trigger(item.job);
+                                    }
+                                }>"重新构建"</button>
+                            </Show>
+                            <Show when=move || matches!(ctx.log_status.get().as_str(), "running" | "queued")>
+                                <button class="btn danger sm" on:click=move |_| {
+                                    if let Some(bid) = ctx.log_build_id.get_untracked() {
+                                        let tok = ctx.token.get_untracked();
+                                        spawn_local(async move {
+                                            match send_empty("POST", &format!("/api/builds/{bid}/cancel"), &tok, None).await {
+                                                Ok(()) => ctx.toast("已发送取消请求", "ok"),
+                                                Err(e) => ctx.toast(e, "err"),
+                                            }
+                                        });
+                                    }
+                                }>"取消构建"</button>
+                            </Show>
+                            <button class="icon-btn" title="全屏" on:click=move |_| ctx.log_fullscreen.update(|v| *v = !*v)>"⛶"</button>
+                            <button class="icon-btn" title="关闭" on:click=move |_| ctx.close_log()>"✕"</button>
+                        </div>
+                    </div>
+                    <div class="log-toolbar">
+                        <div class="log-search">
+                            <input placeholder="过滤日志关键词..." prop:value=move || ctx.log_search.get() on:input=move |ev| ctx.log_search.set(event_target_value(&ev)) />
+                        </div>
+                        <label class="chip-toggle"><input type="checkbox" prop:checked=move || ctx.log_only_errors.get() on:change=move |ev| ctx.log_only_errors.set(event_target_checked(&ev)) /><span>"仅看错误"</span></label>
+                        <label class="chip-toggle"><input type="checkbox" prop:checked=move || ctx.log_autoscroll.get() on:change=move |ev| ctx.log_autoscroll.set(event_target_checked(&ev)) /><span>"自动滚动"</span></label>
+                        <div class="spacer"></div>
+                        <span class="muted xs mono">{move || format!("{} 行", ctx.log_lines.get().len())}</span>
+                        <button class="btn ghost xs" on:click=move |_| {
+                            let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
+                            spawn_local(async move {
+                                match copy_to_clipboard(&text).await {
+                                    Ok(()) => ctx.toast("日志已复制", "ok"),
+                                    Err(e) => ctx.toast(e, "err"),
+                                }
+                            });
+                        }>"复制"</button>
+                        <button class="btn ghost xs" on:click=move |_| {
+                            let text = ctx.log_lines.get_untracked().into_iter().map(|l| l.plain).collect::<Vec<_>>().join("\n");
+                            let name = format!("{}-{}.log", ctx.log_job_name.get_untracked(), ctx.log_build_num.get_untracked().unwrap_or(0));
+                            download_text_file(&name, &text);
+                        }>"下载 .log"</button>
+                    </div>
+                    <div id="log-output" class="terminal-wrap">
+                        {move || {
+                            let q = ctx.log_search.get();
+                            let ql = q.trim().to_ascii_lowercase();
+                            let only_err = ctx.log_only_errors.get();
+                            let matched: Vec<_> = ctx.log_lines.get().into_iter().filter(|l| {
+                                if !ql.is_empty() && !l.plain.to_ascii_lowercase().contains(&ql) { return false; }
+                                if only_err && classify_line(&l.plain) != "is-error" { return false; }
+                                true
+                            }).collect();
+                            if matched.is_empty() {
+                                return view! { <div class="log-empty">"暂无匹配日志输出"</div> }.into_any();
+                            }
+                            matched.into_iter().map(|l| {
+                                let cls = format!("log-line {}", classify_line(&l.plain));
+                                let html = ansi_to_html(&l.raw, &q);
+                                view! { <div class=cls><span class="log-ln">{l.n}</span><span class="log-txt" inner_html=html></span></div> }
+                            }).collect_view().into_any()
+                        }}
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn SshModal(ctx: AppCtx) -> impl IntoView {
+    let name = RwSignal::new(String::new());
+    let host = RwSignal::new(String::new());
+    let port = RwSignal::new("22".to_string());
+    let username = RwSignal::new("root".to_string());
+    let key_path = RwSignal::new(String::new());
+    let remote_dir = RwSignal::new(String::new());
+
+    view! {
+        <Show when=move || ctx.ssh_modal_open.get()>
+            <div class="modal">
+                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let req = UpsertSshTargetRequest {
+                        name: name.get_untracked().trim().to_string(),
+                        host: host.get_untracked().trim().to_string(),
+                        port: port.get_untracked().parse().unwrap_or(22),
+                        username: username.get_untracked().trim().to_string(),
+                        key_path: Some(key_path.get_untracked().trim().to_string()).filter(|s| !s.is_empty()),
+                        remote_dir: remote_dir.get_untracked().trim().to_string(),
+                    };
+                    let tok = ctx.token.get_untracked();
+                    spawn_local(async move {
+                        match send_json::<_, SshTarget>("POST", "/api/admin/ssh-targets", &tok, &req).await {
+                            Ok(_) => { ctx.ssh_modal_open.set(false); ctx.toast("SSH 目标已添加", "ok"); ctx.load_ssh(); }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head"><strong>"添加 SSH 目标"</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.ssh_modal_open.set(false)>"✕"</button></div>
+                    <div class="modal-body form-grid">
+                        <div class="field full"><label>"名称 *"</label><input required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"主机 *"</label><input required prop:value=move || host.get() on:input=move |ev| host.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"端口"</label><input type="number" prop:value=move || port.get() on:input=move |ev| port.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"用户名"</label><input prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"私钥路径"</label><input prop:value=move || key_path.get() on:input=move |ev| key_path.set(event_target_value(&ev)) /></div>
+                        <div class="field full"><label>"远程目录"</label><input prop:value=move || remote_dir.get() on:input=move |ev| remote_dir.set(event_target_value(&ev)) /></div>
+                    </div>
+                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.ssh_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存"</button></div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn UserModal(ctx: AppCtx) -> impl IntoView {
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let role = RwSignal::new("user".to_string());
+    let access_roles = RwSignal::new(String::new());
+    let enabled = RwSignal::new(true);
+
+    Effect::new(move |_| {
+        if ctx.user_modal_open.get() {
+            if let Some(u) = ctx.editing_user.get_untracked() {
+                username.set(u.username);
+                password.set(String::new());
+                role.set(u.role.as_str().to_string());
+                access_roles.set(u.access_roles.join(", "));
+                enabled.set(!u.disabled);
+            } else {
+                username.set(String::new());
+                password.set(String::new());
+                role.set("user".to_string());
+                access_roles.set(String::new());
+                enabled.set(true);
+            }
+        }
+    });
+
+    view! {
+        <Show when=move || ctx.user_modal_open.get()>
+            <div class="modal">
+                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let groups: Vec<String> = access_roles.get_untracked().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    let pw = password.get_untracked();
+                    let r = UserRole::parse(&role.get_untracked());
+                    let tok = ctx.token.get_untracked();
+                    let edit = ctx.editing_user.get_untracked();
+                    spawn_local(async move {
+                        let res: Result<User, String> = if let Some(u) = edit {
+                            let req = UpdateUserRequest {
+                                role: Some(r),
+                                access_roles: Some(groups),
+                                disabled: Some(!enabled.get_untracked()),
+                                password: Some(pw).filter(|s| !s.is_empty()),
+                            };
+                            send_json("PUT", &format!("/api/admin/users/{}", u.id), &tok, &req).await
+                        } else {
+                            let req = CreateUserRequest {
+                                username: username.get_untracked().trim().to_string(),
+                                password: pw,
+                                role: r,
+                                access_roles: groups,
+                            };
+                            send_json("POST", "/api/admin/users", &tok, &req).await
+                        };
+                        match res {
+                            Ok(_) => { ctx.user_modal_open.set(false); ctx.toast("用户已保存", "ok"); ctx.load_users_and_roles(); }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head"><strong>{move || if ctx.editing_user.get().is_some() { "编辑用户" } else { "新建用户" }}</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.user_modal_open.set(false)>"✕"</button></div>
+                    <div class="modal-body form-grid">
+                        <div class="field full"><label>"用户名 *"</label><input required disabled=move || ctx.editing_user.get().is_some() prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></div>
+                        <div class="field full"><label>{move || if ctx.editing_user.get().is_some() { "重置密码（留空不修改）" } else { "密码 *" }}</label><input type="password" required=move || ctx.editing_user.get().is_none() prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"系统角色"</label><select prop:value=move || role.get() on:change=move |ev| role.set(event_target_value(&ev))><option value="user">"普通用户"</option><option value="admin">"管理员"</option></select></div>
+                        <div class="field"><label>"状态"</label><label class="switch-row compact"><input type="checkbox" prop:checked=move || enabled.get() on:change=move |ev| enabled.set(event_target_checked(&ev)) /><span>"账号启用"</span></label></div>
+                        <div class="field full"><label>"RBAC 权限组（逗号分隔）"</label><input prop:value=move || access_roles.get() on:input=move |ev| access_roles.set(event_target_value(&ev)) /></div>
+                    </div>
+                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.user_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存"</button></div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn RoleModal(ctx: AppCtx) -> impl IntoView {
+    let name = RwSignal::new(String::new());
+    let pattern = RwSignal::new(".*".to_string());
+    let can_build = RwSignal::new(true);
+    let can_cancel = RwSignal::new(true);
+    let can_edit = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        if ctx.role_modal_open.get() {
+            if let Some(r) = ctx.editing_role.get_untracked() {
+                name.set(r.name);
+                pattern.set(r.job_pattern);
+                can_build.set(r.can_build);
+                can_cancel.set(r.can_cancel);
+                can_edit.set(r.can_edit);
+            } else {
+                name.set(String::new());
+                pattern.set(".*".to_string());
+                can_build.set(true);
+                can_cancel.set(true);
+                can_edit.set(false);
+            }
+        }
+    });
+
+    view! {
+        <Show when=move || ctx.role_modal_open.get()>
+            <div class="modal">
+                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let role = RbacRole {
+                        name: name.get_untracked().trim().to_string(),
+                        job_pattern: pattern.get_untracked().trim().to_string(),
+                        can_build: can_build.get_untracked(),
+                        can_cancel: can_cancel.get_untracked(),
+                        can_edit: can_edit.get_untracked(),
+                    };
+                    let tok = ctx.token.get_untracked();
+                    spawn_local(async move {
+                        let raw = serde_json::to_string(&role).unwrap_or_default();
+                        match send_empty("PUT", "/api/admin/roles", &tok, Some(raw)).await {
+                            Ok(()) => { ctx.role_modal_open.set(false); ctx.toast("RBAC 角色已保存", "ok"); ctx.load_users_and_roles(); }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head"><strong>"新增 / 更新 RBAC 角色"</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.role_modal_open.set(false)>"✕"</button></div>
+                    <div class="modal-body form-grid">
+                        <div class="field full"><label>"角色名 *"</label><input required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></div>
+                        <div class="field full"><label>"任务匹配正则 *"</label><input required prop:value=move || pattern.get() on:input=move |ev| pattern.set(event_target_value(&ev)) /></div>
+                        <div class="field full muted xs">{move || match count_pattern_matches(&pattern.get(), &ctx.jobs.get()) { Ok(n) => format!("当前正则匹配 {n} / {} 个任务", ctx.jobs.get().len()), Err(e) => e.to_string() }}</div>
+                        <div class="field full checks-row">
+                            <label class="switch-row compact"><input type="checkbox" prop:checked=move || can_build.get() on:change=move |ev| can_build.set(event_target_checked(&ev)) /><span>"允许构建"</span></label>
+                            <label class="switch-row compact"><input type="checkbox" prop:checked=move || can_cancel.get() on:change=move |ev| can_cancel.set(event_target_checked(&ev)) /><span>"允许取消"</span></label>
+                            <label class="switch-row compact"><input type="checkbox" prop:checked=move || can_edit.get() on:change=move |ev| can_edit.set(event_target_checked(&ev)) /><span>"允许编辑"</span></label>
+                        </div>
+                    </div>
+                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.role_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存角色"</button></div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn NotifyModal(ctx: AppCtx) -> impl IntoView {
+    let name = RwSignal::new(String::new());
+    let kind = RwSignal::new("wechat".to_string());
+    let url = RwSignal::new(String::new());
+    let enabled = RwSignal::new(true);
+    let is_default = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        if ctx.notify_modal_open.get() {
+            if let Some(c) = ctx.editing_channel.get_untracked() {
+                name.set(c.name);
+                kind.set(c.kind.as_str().to_string());
+                url.set(c.webhook_url);
+                enabled.set(c.enabled);
+                is_default.set(c.is_default);
+            } else {
+                name.set(String::new());
+                kind.set("wechat".to_string());
+                url.set(String::new());
+                enabled.set(true);
+                is_default.set(false);
+            }
+        }
+    });
+
+    view! {
+        <Show when=move || ctx.notify_modal_open.get()>
+            <div class="modal">
+                <form class="modal-panel sm" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let req = UpsertNotifyChannelRequest {
+                        name: name.get_untracked().trim().to_string(),
+                        kind: NotifyChannelKind::parse(&kind.get_untracked()),
+                        webhook_url: url.get_untracked().trim().to_string(),
+                        enabled: enabled.get_untracked(),
+                        is_default: is_default.get_untracked(),
+                    };
+                    let tok = ctx.token.get_untracked();
+                    let edit = ctx.editing_channel.get_untracked();
+                    spawn_local(async move {
+                        let res: Result<NotifyChannel, String> = if let Some(c) = edit {
+                            send_json("PUT", &format!("/api/admin/notify-channels/{}", c.id), &tok, &req).await
+                        } else {
+                            send_json("POST", "/api/admin/notify-channels", &tok, &req).await
+                        };
+                        match res {
+                            Ok(_) => { ctx.notify_modal_open.set(false); ctx.toast("通知渠道已保存", "ok"); ctx.load_settings(); }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head"><strong>{move || if ctx.editing_channel.get().is_some() { "编辑通知渠道" } else { "添加通知渠道" }}</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.notify_modal_open.set(false)>"✕"</button></div>
+                    <div class="modal-body form-grid">
+                        <div class="field full"><label>"渠道名称 *"</label><input required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"类型"</label><select prop:value=move || kind.get() on:change=move |ev| kind.set(event_target_value(&ev))><option value="wechat">"企业微信 (Markdown)"</option><option value="webhook">"通用 Webhook (JSON POST)"</option></select></div>
+                        <div class="field"><label>"选项"</label><div class="checks-row" style="padding-top:6px"><label class="switch-row compact"><input type="checkbox" prop:checked=move || enabled.get() on:change=move |ev| enabled.set(event_target_checked(&ev)) /><span>"启用"</span></label><label class="switch-row compact"><input type="checkbox" prop:checked=move || is_default.get() on:change=move |ev| is_default.set(event_target_checked(&ev)) /><span>"默认"</span></label></div></div>
+                        <div class="field full"><label>"Webhook URL *"</label><input required prop:value=move || url.get() on:input=move |ev| url.set(event_target_value(&ev)) /></div>
+                    </div>
+                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.notify_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"保存渠道"</button></div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn PasswordModal(ctx: AppCtx) -> impl IntoView {
+    let old_pw = RwSignal::new(String::new());
+    let new_pw = RwSignal::new(String::new());
+    view! {
+        <Show when=move || ctx.pw_modal_open.get()>
+            <div class="modal">
+                <form class="modal-panel xs" on:submit=move |ev: leptos::ev::SubmitEvent| {
+                    ev.prevent_default();
+                    let req = ChangePasswordRequest {
+                        current_password: old_pw.get_untracked(),
+                        new_password: new_pw.get_untracked(),
+                    };
+                    let tok = ctx.token.get_untracked();
+                    spawn_local(async move {
+                        let raw = serde_json::to_string(&req).unwrap_or_default();
+                        match send_empty("POST", "/api/auth/password", &tok, Some(raw)).await {
+                            Ok(()) => { ctx.pw_modal_open.set(false); old_pw.set(String::new()); new_pw.set(String::new()); ctx.toast("密码已更新", "ok"); }
+                            Err(e) => ctx.toast(e, "err"),
+                        }
+                    });
+                }>
+                    <div class="modal-head"><strong>"修改密码"</strong><div class="spacer"></div><button type="button" class="icon-btn" on:click=move |_| ctx.pw_modal_open.set(false)>"✕"</button></div>
+                    <div class="modal-body">
+                        <div class="field"><label>"当前密码"</label><input type="password" required prop:value=move || old_pw.get() on:input=move |ev| old_pw.set(event_target_value(&ev)) /></div>
+                        <div class="field"><label>"新密码（至少 6 位）"</label><input type="password" required prop:value=move || new_pw.get() on:input=move |ev| new_pw.set(event_target_value(&ev)) /></div>
+                    </div>
+                    <div class="modal-foot"><button type="button" class="btn ghost" on:click=move |_| ctx.pw_modal_open.set(false)>"取消"</button><button type="submit" class="btn primary">"确认修改"</button></div>
+                </form>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn ConfirmModal(ctx: AppCtx) -> impl IntoView {
+    view! {
+        <Show when=move || ctx.confirm_state.get().is_some()>
+            <div class="modal">
+                <div class="modal-panel xs">
+                    <div class="modal-head">
+                        <strong>{move || ctx.confirm_state.get().map(|c| c.title).unwrap_or_default()}</strong>
+                        <div class="spacer"></div>
+                        <button type="button" class="icon-btn" on:click=move |_| ctx.resolve_confirm(false)>"✕"</button>
+                    </div>
+                    <div class="modal-body">
+                        <p class="muted" style="margin:0;line-height:1.6">{move || ctx.confirm_state.get().map(|c| c.msg).unwrap_or_default()}</p>
+                    </div>
+                    <div class="modal-foot">
+                        <button type="button" class="btn ghost" on:click=move |_| ctx.resolve_confirm(false)>"取消"</button>
+                        <button
+                            type="button"
+                            class=move || if ctx.confirm_state.get().map(|c| c.danger).unwrap_or(true) { "btn danger" } else { "btn primary" }
+                            on:click=move |_| ctx.resolve_confirm(true)
+                        >{move || ctx.confirm_state.get().map(|c| c.confirm_label).unwrap_or_else(|| "确认".to_string())}</button>
+                    </div>
+                </div>
+            </div>
+        </Show>
+    }
+}

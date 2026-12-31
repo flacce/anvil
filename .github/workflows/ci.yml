@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -16,17 +16,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust nightly with musl target
+      - name: Install Rust nightly with musl and wasm32 targets
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl,wasm32-unknown-unknown
           components: clippy
 
       - name: Install musl build tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Install Trunk (WASM bundler)
+        uses: taiki-e/install-action@trunk
+
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
+
+      - name: Build pure-Rust Leptos frontend (WASM)
+        working-directory: crates/ci-frontend
+        run: trunk build --release
 
       - name: Run unit tests
         run: cargo test --workspace

@@ -11,10 +11,16 @@ use sha2::{Digest, Sha256};
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let assets_dir = manifest_dir.join("assets");
+    let dist_dir = manifest_dir.join("dist");
+    let assets_dir = if dist_dir.is_dir() && dist_dir.join("index.html").is_file() {
+        dist_dir
+    } else {
+        manifest_dir.join("assets")
+    };
     let embedded_dir = out_dir.join("embedded");
 
-    println!("cargo::rerun-if-changed={}", assets_dir.display());
+    println!("cargo::rerun-if-changed={}", manifest_dir.join("dist").display());
+    println!("cargo::rerun-if-changed={}", manifest_dir.join("assets").display());
 
     if embedded_dir.exists() {
         fs::remove_dir_all(&embedded_dir).expect("clean embedded dir");
@@ -112,6 +118,7 @@ fn guess_content_type(path: &Path) -> &'static str {
         Some("js") => "application/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("svg") => "image/svg+xml",
+        Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
 }

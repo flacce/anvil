@@ -5,13 +5,13 @@ use uuid::Uuid;
 
 use crate::models::{Build, JobKind, JobParam, NotifyChannelKind, UserRole};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub token: String,
     pub username: String,
@@ -19,7 +19,7 @@ pub struct AuthResponse {
     pub access_roles: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUserRequest {
     pub username: String,
     pub password: String,
@@ -28,7 +28,7 @@ pub struct CreateUserRequest {
     pub access_roles: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateUserRequest {
     pub role: Option<UserRole>,
     pub access_roles: Option<Vec<String>>,
@@ -36,13 +36,13 @@ pub struct UpdateUserRequest {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertJobRequest {
     pub name: String,
     #[serde(default = "default_view")]
@@ -74,19 +74,19 @@ pub struct UpsertJobRequest {
     pub notify_channel_ids: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TriggerBuildRequest {
     #[serde(default)]
     pub params: BTreeMap<String, String>,
     pub git_branch: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriggerBuildResponse {
     pub build: Build,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertSshTargetRequest {
     pub name: String,
     pub host: String,
@@ -99,21 +99,21 @@ pub struct UpsertSshTargetRequest {
     pub remote_dir: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportJenkinsRequest {
     pub jenkins_home: String,
     #[serde(default)]
     pub overwrite: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportJenkinsResponse {
     pub imported: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub name: String,
     pub version: String,
@@ -140,7 +140,7 @@ pub struct GitLabProject {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpsertNotifyChannelRequest {
     pub name: String,
     #[serde(default = "default_notify_kind")]
@@ -152,13 +152,13 @@ pub struct UpsertNotifyChannelRequest {
     pub is_default: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameViewRequest {
     pub from: String,
     pub to: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchViewRequest {
     pub job_ids: Vec<Uuid>,
     pub view_name: String,
