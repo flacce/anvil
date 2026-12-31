@@ -175,17 +175,43 @@ impl Storage {
             return Err(AppError::Validation("视图名称不能为空".into()));
         }
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query("UPDATE jobs SET view_name = ?, updated_at = ? WHERE view_name = ?")
-            .bind(to)
-            .bind(now)
-            .bind(from)
-            .execute(&self.pool)
+        let rows = sqlx::query("SELECT id, view_name FROM jobs")
+            .fetch_all(&self.pool)
             .await
             .map_err(|e| AppError::Storage(e.to_string()))?;
-        Ok(res.rows_affected())
+        let mut updated = 0u64;
+        for row in rows {
+            let id: String = row.get("id");
+            let raw: String = row.get("view_name");
+            let mut views = ci_common::parse_job_views(&raw);
+            let mut changed = false;
+            for v in &mut views {
+                if v == from {
+                    *v = to.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                let next = ci_common::format_job_views(&views);
+                let res = sqlx::query("UPDATE jobs SET view_name = ?, updated_at = ? WHERE id = ?")
+                    .bind(&next)
+                    .bind(&now)
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?;
+                updated += res.rows_affected();
+            }
+        }
+        Ok(updated)
     }
 
-    pub async fn batch_update_job_view(&self, job_ids: &[Uuid], view_name: &str) -> AppResult<u64> {
+    pub async fn batch_update_job_view(
+        &self,
+        job_ids: &[Uuid],
+        view_name: &str,
+        append: bool,
+    ) -> AppResult<u64> {
         let view_name = view_name.trim();
         if view_name.is_empty() {
             return Err(AppError::Validation("视图名称不能为空".into()));
@@ -193,8 +219,28 @@ impl Storage {
         let now = Utc::now().to_rfc3339();
         let mut updated = 0u64;
         for id in job_ids {
+            let next = if append {
+                let existing: Option<String> =
+                    sqlx::query_scalar("SELECT view_name FROM jobs WHERE id = ?")
+                        .bind(id.to_string())
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| AppError::Storage(e.to_string()))?;
+                let mut views = existing
+                    .as_deref()
+                    .map(ci_common::parse_job_views)
+                    .unwrap_or_default();
+                for v in ci_common::parse_job_views(view_name) {
+                    if !views.iter().any(|x| x == &v) {
+                        views.push(v);
+                    }
+                }
+                ci_common::format_job_views(&views)
+            } else {
+                ci_common::format_job_views(&ci_common::parse_job_views(view_name))
+            };
             let res = sqlx::query("UPDATE jobs SET view_name = ?, updated_at = ? WHERE id = ?")
-                .bind(view_name)
+                .bind(&next)
                 .bind(&now)
                 .bind(id.to_string())
                 .execute(&self.pool)

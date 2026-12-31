@@ -989,7 +989,7 @@ async fn batch_update_job_view(
     require_admin(&claims)?;
     let updated = state
         .storage
-        .batch_update_job_view(&req.job_ids, &req.view_name)
+        .batch_update_job_view(&req.job_ids, &req.view_name, req.append)
         .await?;
     Ok(Json(serde_json::json!({ "updated": updated })))
 }

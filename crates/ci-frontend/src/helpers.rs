@@ -92,9 +92,10 @@ pub fn count_pattern_matches(pattern: &str, jobs: &[JobSummary]) -> Result<usize
 pub fn unique_views(jobs: &[JobSummary]) -> Vec<String> {
     let mut views = Vec::new();
     for item in jobs {
-        let v = item.job.view_name.trim();
-        if !v.is_empty() && !views.iter().any(|x: &String| x == v) {
-            views.push(v.to_string());
+        for v in ci_common::parse_job_views(&item.job.view_name) {
+            if !views.iter().any(|x: &String| x == &v) {
+                views.push(v);
+            }
         }
     }
     views

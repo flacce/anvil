@@ -7,7 +7,8 @@ use ci_common::{
     LoginRequest, NotifyChannel, NotifyChannelKind, RbacRole, RenameViewRequest, SshTarget,
     TriggerBuildRequest, TriggerBuildResponse, UpdateGitAuthRequest, UpdateUserRequest,
     UpsertJobRequest, UpsertNotifyChannelRequest, UpsertSshTargetRequest, User, UserRole,
-    WeChatConfig, extract_git_https_host, git_auth_matches_host, normalize_git_host,
+    WeChatConfig, extract_git_https_host, git_auth_matches_host, job_in_view, normalize_git_host,
+    parse_job_views, toggle_job_view,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -71,6 +72,46 @@ fn SignalWave(
         <svg class=move || class.get() viewBox="0 0 640 34" preserveAspectRatio="none">
             <path class="auth-wave-path" d=cached_wave_path()></path>
         </svg>
+    }
+}
+
+/// Modern horizontal pipeline stage chain derived directly from job configuration.
+#[component]
+fn PipelineChain(job: Job, status: String) -> impl IntoView {
+    let mut nodes: Vec<&'static str> = Vec::with_capacity(4);
+    if job.git_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        nodes.push("Git");
+    }
+    match job.kind {
+        JobKind::Maven => nodes.push("Maven"),
+        JobKind::Frontend => nodes.push("Build"),
+        JobKind::Shell => {
+            if nodes.is_empty() {
+                nodes.push("Shell");
+            }
+        }
+    }
+    if job.ssh_target_id.is_some() {
+        nodes.push("SSH");
+    }
+    if job.wx_notify || !job.notify_channel_ids.is_empty() {
+        nodes.push("通知");
+    }
+    let len = nodes.len();
+    let cls = format!("chain-bar {status}");
+    view! {
+        <div class=cls aria-label="构建链路">
+            {nodes.into_iter().enumerate().map(|(idx, label)| {
+                let is_last = idx + 1 == len;
+                view! {
+                    <span class="chain-node">
+                        <span class="chain-dot"></span>
+                        <span>{label}</span>
+                    </span>
+                    {(!is_last).then(|| view! { <span class="chain-link"></span> })}
+                }
+            }).collect_view()}
+        </div>
     }
 }
 
@@ -200,6 +241,7 @@ struct AppCtx {
     status_filter: RwSignal<String>,
     activity_filter: RwSignal<String>,
     layout: RwSignal<String>,
+    theme: RwSignal<String>,
     search: RwSignal<String>,
     admin_nav_open: RwSignal<bool>,
     mobile_menu_open: RwSignal<bool>,
@@ -213,6 +255,7 @@ struct AppCtx {
     roles: RwSignal<Vec<RbacRole>>,
     wechat_cfg: RwSignal<WeChatConfig>,
     git_auth: RwSignal<GitAuthStatus>,
+    git_auth_loaded: RwSignal<bool>,
     armed_build_job: RwSignal<Option<Uuid>>,
 
     // Job editor drawer
@@ -293,6 +336,9 @@ impl AppCtx {
         let layout = local_get("anvil_layout").unwrap_or_else(|| "grid".to_string());
         let admin_nav_open = local_get("anvil_admin_nav_open").as_deref() == Some("1");
 
+        let theme = local_get("anvil_theme")
+            .filter(|t| t == "light" || t == "dark")
+            .unwrap_or_else(|| "dark".to_string());
         Self {
             token: RwSignal::new(token),
             user: RwSignal::new(user),
@@ -301,6 +347,7 @@ impl AppCtx {
             status_filter: RwSignal::new("all".to_string()),
             activity_filter: RwSignal::new("all".to_string()),
             layout: RwSignal::new(layout),
+            theme: RwSignal::new(theme),
             search: RwSignal::new(String::new()),
             admin_nav_open: RwSignal::new(admin_nav_open),
             mobile_menu_open: RwSignal::new(false),
@@ -318,6 +365,7 @@ impl AppCtx {
                 has_token: false,
                 matched_jobs: 0,
             }),
+            git_auth_loaded: RwSignal::new(false),
             armed_build_job: RwSignal::new(None),
             job_drawer_open: RwSignal::new(false),
             job_draft: RwSignal::new(JobDraft::new_default("ops".to_string())),
@@ -418,6 +466,7 @@ impl AppCtx {
     fn logout(self, silent: bool) {
         close_log_es();
         self.log_open.set(false);
+        self.git_auth_loaded.set(false);
         self.token.set(String::new());
         self.user.set(None);
         local_remove("anvil_token");
@@ -443,11 +492,12 @@ impl AppCtx {
                 }
                 Err(_) => {}
             }
-            if let Ok(jobs) = get_json::<Vec<JobSummary>>("/api/jobs", &tok).await {
-                self.jobs.set(jobs);
-            }
             if let Ok(ga) = get_json::<GitAuthStatus>("/api/git-auth/summary", &tok).await {
                 self.git_auth.set(ga);
+                self.git_auth_loaded.set(true);
+            }
+            if let Ok(jobs) = get_json::<Vec<JobSummary>>("/api/jobs", &tok).await {
+                self.jobs.set(jobs);
             }
         });
     }
@@ -518,6 +568,7 @@ impl AppCtx {
             }
             if let Ok(ga) = get_json::<GitAuthStatus>("/api/admin/git-auth", &tok).await {
                 self.git_auth.set(ga);
+                self.git_auth_loaded.set(true);
             }
             if let Ok(list) =
                 get_json::<Vec<NotifyChannel>>("/api/admin/notify-channels", &tok).await
@@ -963,6 +1014,18 @@ pub fn App() -> impl IntoView {
         cb.forget();
     }
 
+    // Persist and apply dark/light theme attribute on <html>
+    Effect::new(move |_| {
+        let t = ctx.theme.get();
+        local_set("anvil_theme", &t);
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.document_element())
+        {
+            let _ = el.set_attribute("data-theme", &t);
+        }
+    });
+
     // Initial load & ?build=<id> deep link
     Effect::new(move |_| {
         if !ctx.token.get().is_empty() {
@@ -1157,6 +1220,7 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
             </div>
             <div class="auth-glow" aria-hidden="true"></div>
             <div class="auth-grain" aria-hidden="true"></div>
+            <ThemeToggle ctx floating=true />
             <form
                 class=move || auth_state.get().card_class()
                 on:submit=on_submit
@@ -1219,10 +1283,75 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
     }
 }
 
+/// Compact dark/light theme switcher button backed by `ctx.theme`.
+#[component]
+fn ThemeToggle(ctx: AppCtx, #[prop(optional)] floating: bool) -> impl IntoView {
+    let cls = if floating { "icon-btn theme-float" } else { "icon-btn theme-btn" };
+    view! {
+        <button
+            type="button"
+            class=cls
+            title=move || if ctx.theme.get() == "light" { "切换深色背景" } else { "切换浅色背景" }
+            aria-label="切换深浅主题"
+            on:click=move |_| ctx.theme.update(|t| *t = if t == "light" { "dark".to_string() } else { "light".to_string() })
+        >
+            {move || if ctx.theme.get() == "light" {
+                view! {
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/>
+                    </svg>
+                }.into_any()
+            } else {
+                view! {
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="4"/>
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+                    </svg>
+                }.into_any()
+            }}
+        </button>
+    }
+}
+
 #[component]
 fn CockpitShell(ctx: AppCtx) -> impl IntoView {
+    let ambient_ref = NodeRef::<leptos::html::Canvas>::new();
+    let grain_style = format!("--grain-url: {};", grain_data_url());
+
+    // Reuse the login ambient FBM canvas in the build console (renders only on mount / active state change).
+    Effect::new(move |_| {
+        let active = ctx
+            .health
+            .get()
+            .map(|h| h.active_builds + h.queued_builds > 0)
+            .unwrap_or(false);
+        let state = if active {
+            AuthState::Verifying
+        } else {
+            AuthState::Idle
+        };
+        if let Some(canvas) = ambient_ref.get() {
+            render_ambient_field(&canvas, state);
+        }
+    });
+
     view! {
-        <div class="app-shell">
+        <div class="app-shell" style=grain_style>
+            <div class="console-ambient" aria-hidden="true">
+                <div class=move || {
+                    let active = ctx.health.get().map(|h| h.active_builds + h.queued_builds > 0).unwrap_or(false);
+                    if active { "auth-field-layer is-verifying console-field-layer" } else { "auth-field-layer console-field-layer" }
+                }>
+                    <canvas
+                        class="auth-field-canvas console-field-canvas"
+                        node_ref=ambient_ref
+                        width=FIELD_W
+                        height=FIELD_H
+                    ></canvas>
+                </div>
+                <div class="console-glow"></div>
+                <div class="auth-grain console-grain"></div>
+            </div>
             <aside class=move || if ctx.mobile_menu_open.get() { "sidebar open" } else { "sidebar" }>
                 <div class="side-brand">
                     <div class="logo-mark sm">
@@ -1396,6 +1525,7 @@ fn CockpitShell(ctx: AppCtx) -> impl IntoView {
                         <span class="dot ok"></span>
                         <span>{move || ctx.health.get().map(|h| format!("运行 {}", fmt_uptime(h.uptime_secs))).unwrap_or_else(|| "在线".to_string())}</span>
                     </span>
+                    <ThemeToggle ctx />
                     <button class="btn ghost sm" on:click=move |_| { ctx.refresh_all(); ctx.toast("已刷新", "info"); }>"刷新"</button>
                     <Show when=move || ctx.is_admin_reactive()>
                         <button class="btn primary sm" on:click=move |_| ctx.open_job_drawer(None)>"+ 新建任务"</button>
@@ -1438,7 +1568,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
             .get()
             .into_iter()
             .filter(|item| {
-                if v != "all" && item.job.view_name != v {
+                if !job_in_view(&item.job.view_name, &v) {
                     return false;
                 }
                 if sf != "all" && job_effective_status(item) != sf {
@@ -1513,7 +1643,7 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                         views.extend(unique_views(&jobs));
                         let cur = ctx.view.get();
                         views.into_iter().map(|v| {
-                            let count = if v == "all" { jobs.len() } else { jobs.iter().filter(|x| x.job.view_name == v).count() };
+                            let count = if v == "all" { jobs.len() } else { jobs.iter().filter(|x| job_in_view(&x.job.view_name, &v)).count() };
                             let active = cur == v;
                             let v_click = v.clone();
                             view! {
@@ -1626,10 +1756,18 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                         {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
                                                     </td>
                                                     <td class="col-view">
-                                                        <span
-                                                            class=if admin { "meta-chip view-chip editable" } else { "meta-chip view-chip" }
-                                                            on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
-                                                        >{vname}</span>
+                                                        <div class="view-chips-cell">
+                                                            {parse_job_views(&vname).into_iter().map(|single_v| {
+                                                                let j_click = j4.clone();
+                                                                let v_arg = single_v.clone();
+                                                                view! {
+                                                                    <span
+                                                                        class=if admin { "meta-chip view-chip editable" } else { "meta-chip view-chip" }
+                                                                        on:click=move |_| if admin { ctx.open_views_drawer(Some(j_click.id), v_arg.clone()); }
+                                                                    >{single_v}</span>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
                                                     </td>
                                                     <td class="col-kind"><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
                                                     <td class="col-branch">
@@ -1647,6 +1785,9 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                                     </span>
                                                                     {https_repo.map(|(url, host)| view! {
                                                                         {move || {
+                                                                            if !ctx.git_auth_loaded.get() {
+                                                                                return ().into_any();
+                                                                            }
                                                                             let ga = ctx.git_auth.get();
                                                                             if git_auth_matches_host(&ga.host, ga.has_token, &url) {
                                                                                 ().into_any()
@@ -1739,16 +1880,26 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                             </div>
                                             <span class=format!("status-pill {st}")>{pill}</span>
                                         </div>
+                                        <PipelineChain job=item.job.clone() status=st.to_string() />
                                         <div class="job-meta-row">
                                             <span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span>
-                                            <span
-                                                class=if admin { "meta-chip editable" } else { "meta-chip" }
-                                                on:click=move |_| if admin { ctx.open_views_drawer(Some(j4.id), j4.view_name.clone()); }
-                                            >{item.job.view_name.clone()}</span>
+                                            {parse_job_views(&item.job.view_name).into_iter().map(|single_v| {
+                                                let j_click = j4.clone();
+                                                let v_arg = single_v.clone();
+                                                view! {
+                                                    <span
+                                                        class=if admin { "meta-chip view-chip editable" } else { "meta-chip view-chip" }
+                                                        on:click=move |_| if admin { ctx.open_views_drawer(Some(j_click.id), v_arg.clone()); }
+                                                    >{single_v}</span>
+                                                }
+                                            }).collect_view()}
                                             {item.job.git_url.as_ref().map(|_| view! { <span class="meta-chip">{item.job.git_branch.clone()}</span> })}
                                             {item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h))).map(|(url, host)| {
                                                 view! {
                                                     {move || {
+                                                        if !ctx.git_auth_loaded.get() {
+                                                            return ().into_any();
+                                                        }
                                                         let ga = ctx.git_auth.get();
                                                         if git_auth_matches_host(&ga.host, ga.has_token, &url) {
                                                             ().into_any()
@@ -2096,6 +2247,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                             git_user_input.set(u.clone());
                             git_inputs_dirty.set(false);
                             ctx.git_auth.set(status);
+                            ctx.git_auth_loaded.set(true);
                             git_token_input.set(String::new());
                             ctx.toast("Git 凭据已保存，正在校验连通性…", "ok");
                             if has_tok {
@@ -2200,6 +2352,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                                             git_inputs_dirty.set(false);
                                             git_verify_result.set(None);
                                             ctx.git_auth.set(status);
+                                            ctx.git_auth_loaded.set(true);
                                             ctx.toast("已清空 Git 令牌", "ok");
                                         }
                                         Err(e) => ctx.toast(e, "err"),
@@ -2411,13 +2564,24 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                             <div class="form-grid">
                                 <div class="field"><label>"任务名称 *"</label><input required prop:value=move || ctx.job_draft.get().name on:input=move |ev| ctx.job_draft.update(|d| d.name = event_target_value(&ev)) /></div>
                                 <div class="field">
-                                    <label>"所属视图"</label>
-                                    <input prop:value=move || ctx.job_draft.get().view_name on:input=move |ev| ctx.job_draft.update(|d| d.view_name = event_target_value(&ev)) />
+                                    <label>"所属视图（可多选，逗号分隔）"</label>
+                                    <input placeholder="kunpeng, 常用" prop:value=move || ctx.job_draft.get().view_name on:input=move |ev| ctx.job_draft.update(|d| d.view_name = event_target_value(&ev)) />
                                     <div class="quick-chips">
-                                        {move || unique_views(&ctx.jobs.get()).into_iter().map(|v| {
-                                            let vc = v.clone();
-                                            view! { <button type="button" class="quick-chip" on:click=move |_| ctx.job_draft.update(|d| d.view_name = vc.clone())>{v}</button> }
-                                        }).collect_view()}
+                                        {move || {
+                                            let cur_raw = ctx.job_draft.get().view_name;
+                                            let cur_views = parse_job_views(&cur_raw);
+                                            unique_views(&ctx.jobs.get()).into_iter().map(|v| {
+                                                let selected = cur_views.iter().any(|x| x == &v);
+                                                let vc = v.clone();
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=if selected { "quick-chip active" } else { "quick-chip" }
+                                                        on:click=move |_| ctx.job_draft.update(|d| d.view_name = toggle_job_view(&d.view_name, &vc))
+                                                    >{if selected { format!("✓ {v}") } else { v }}</button>
+                                                }
+                                            }).collect_view()
+                                        }}
                                     </div>
                                 </div>
                                 <div class="field">
@@ -2444,6 +2608,9 @@ fn JobDrawer(ctx: AppCtx) -> impl IntoView {
                                         let Some(host) = extract_git_https_host(&url) else {
                                             return ().into_any();
                                         };
+                                        if !ctx.git_auth_loaded.get() {
+                                            return ().into_any();
+                                        }
                                         let ga = ctx.git_auth.get();
                                         if git_auth_matches_host(&ga.host, ga.has_token, &url) {
                                             let acct = if ga.username.trim().is_empty() { "oauth2".to_string() } else { ga.username.clone() };
@@ -2559,7 +2726,7 @@ fn ViewsDrawer(ctx: AppCtx) -> impl IntoView {
                                 {move || {
                                     let jobs = ctx.jobs.get();
                                     unique_views(&jobs).into_iter().map(|v| {
-                                        let count = jobs.iter().filter(|x| x.job.view_name == v).count();
+                                        let count = jobs.iter().filter(|x| job_in_view(&x.job.view_name, &v)).count();
                                         let edit_val = RwSignal::new(v.clone());
                                         let from_r = v.clone();
                                         let from_d = v.clone();
@@ -2628,17 +2795,35 @@ fn ViewsDrawer(ctx: AppCtx) -> impl IntoView {
                                     if job_ids.is_empty() { ctx.toast("请先勾选至少一个任务", "err"); return; }
                                     let tok = ctx.token.get_untracked();
                                     spawn_local(async move {
-                                        let req = BatchViewRequest { job_ids, view_name: view_name.clone() };
+                                        let req = BatchViewRequest { job_ids, view_name: view_name.clone(), append: true };
                                         match send_json::<_, serde_json::Value>("POST", "/api/admin/jobs/batch-view", &tok, &req).await {
                                             Ok(_) => {
-                                                ctx.toast(format!("已移动至「{view_name}」"), "ok");
+                                                ctx.toast(format!("已加入视图「{view_name}」"), "ok");
                                                 ctx.batch_selected.set(BTreeSet::new());
                                                 ctx.refresh_core();
                                             }
                                             Err(e) => ctx.toast(e, "err"),
                                         }
                                     });
-                                }>"批量移动"</button>
+                                }>"+ 加入视图"</button>
+                                <button type="button" class="btn ghost sm" on:click=move |_| {
+                                    let view_name = ctx.batch_target_view.get_untracked().trim().to_string();
+                                    let job_ids: Vec<Uuid> = ctx.batch_selected.get_untracked().into_iter().collect();
+                                    if view_name.is_empty() { ctx.toast("请输入目标视图名称", "err"); return; }
+                                    if job_ids.is_empty() { ctx.toast("请先勾选至少一个任务", "err"); return; }
+                                    let tok = ctx.token.get_untracked();
+                                    spawn_local(async move {
+                                        let req = BatchViewRequest { job_ids, view_name: view_name.clone(), append: false };
+                                        match send_json::<_, serde_json::Value>("POST", "/api/admin/jobs/batch-view", &tok, &req).await {
+                                            Ok(_) => {
+                                                ctx.toast(format!("已替换为视图「{view_name}」"), "ok");
+                                                ctx.batch_selected.set(BTreeSet::new());
+                                                ctx.refresh_core();
+                                            }
+                                            Err(e) => ctx.toast(e, "err"),
+                                        }
+                                    });
+                                }>"替换视图"</button>
                             </div>
                             <div class="quick-chips">
                                 {move || unique_views(&ctx.jobs.get()).into_iter().map(|v| {

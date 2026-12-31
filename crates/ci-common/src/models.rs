@@ -304,6 +304,60 @@ pub fn git_auth_matches_host(auth_host: &str, has_token: bool, repo_url: &str) -
     repo_host == filter || repo_host.starts_with(&format!("{filter}:"))
 }
 
+/// Split a job's `view_name` string into deduplicated view labels (supports multi-view membership).
+pub fn parse_job_views(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '，', ';', '；', '、']) {
+        let v = part.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("all") {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+/// Join deduplicated view labels back into the persisted `view_name` column.
+pub fn format_job_views(views: &[String]) -> String {
+    let mut out = Vec::new();
+    for v in views {
+        let t = v.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("all") {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out.join(", ")
+}
+
+/// Return whether a job belongs to the requested view (`"all"` matches every job).
+pub fn job_in_view(raw: &str, view: &str) -> bool {
+    let target = view.trim();
+    if target.is_empty() || target.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    parse_job_views(raw).iter().any(|v| v == target)
+}
+
+/// Toggle a view label inside a comma-separated multi-view string.
+pub fn toggle_job_view(raw: &str, target: &str) -> String {
+    let t = target.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return format_job_views(&parse_job_views(raw));
+    }
+    let mut views = parse_job_views(raw);
+    if let Some(pos) = views.iter().position(|v| v == t) {
+        views.remove(pos);
+    } else {
+        views.push(t.to_string());
+    }
+    format_job_views(&views)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeChatConfig {
     pub enabled: bool,

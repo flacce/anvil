@@ -162,6 +162,9 @@ pub struct RenameViewRequest {
 pub struct BatchViewRequest {
     pub job_ids: Vec<Uuid>,
     pub view_name: String,
+    /// When true, append `view_name` to each job's existing views instead of replacing them.
+    #[serde(default)]
+    pub append: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
