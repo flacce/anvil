@@ -1600,7 +1600,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                                         <tr>
                                             <td style="font-weight:600;color:var(--text)">{c.name}</td>
                                             <td><span class="meta-chip">{c.kind.as_str()}</span></td>
-                                            <td class="mono xs table-desc" title=c.webhook_url.clone()>{c.webhook_url}</td>
+                                            <td class="mono xs table-desc" title=c.webhook_url.clone()>{c.webhook_url.clone()}</td>
                                             <td>{if c.is_default { view! { <span class="status-pill running">"默认"</span> }.into_any() } else { view! { <span class="muted xs">"—"</span> }.into_any() }}</td>
                                             <td><span class=if c.enabled { "status-pill success" } else { "status-pill disabled" }>{if c.enabled { "启用" } else { "停用" }}</span></td>
                                             <td class="right">
