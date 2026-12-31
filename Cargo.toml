@@ -8,6 +8,7 @@ members = [
     "crates/ci-webui",
     "crates/ci-server",
 ]
+exclude = ["crates/ci-frontend"]
 
 [workspace.package]
 version = "0.1.0"
