@@ -970,7 +970,7 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
         let (px, py) = LOGIN_PARALLAX.with(|p| p.borrow_mut().step(nx, ny, 0.28));
         let gx = ((px + 1.0) * 50.0).clamp(0.0, 100.0);
         let gy = ((py + 1.0) * 50.0).clamp(0.0, 100.0);
-        let style = el.style();
+        let style = web_sys::HtmlElement::style(&el);
         let _ = style.set_property("--px", &format!("{px:.4}"));
         let _ = style.set_property("--py", &format!("{py:.4}"));
         let _ = style.set_property("--gx", &format!("{gx:.1}%"));
@@ -980,7 +980,7 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
     let on_pointer_leave = move |_| {
         LOGIN_TARGET_PTR.with(|p| p.set((0.0, 0.0)));
         if let Some(el) = shell_ref.get_untracked() {
-            let style = el.style();
+            let style = web_sys::HtmlElement::style(&el);
             let _ = style.set_property("--px", "0");
             let _ = style.set_property("--py", "0");
             let _ = style.set_property("--gx", "50%");
