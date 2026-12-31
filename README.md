@@ -10,7 +10,8 @@ Lightweight, single-binary CI/CD server built in Nightly Rust (`edition = "2024"
 | `ci-storage` | Async SQLite WAL storage (`sqlx`), Argon2id password hashing, HS256 JWT (`jsonwebtoken`), default RBAC roles (`admin`, `全部`, `backend`, `frontend`, `ops`), and CRUD repositories. |
 | `ci-realtime` | `DashMap`-backed `BuildHub` with bounded ring-buffer log replay, broadcast fan-out, and per-build cancellation (`oneshot`). |
 | `ci-runner` | Bounded-concurrency (`max_executors = 4`) local build runner, Git sync, optional Maven step, ANSI-preserving Shell step, SSH connectivity check, build discarder (`days_to_keep`/`num_to_keep`), multi-channel notifier (WeChat Work Markdown & generic JSON webhooks with per-job channel selection and test dispatch), and Jenkins Freestyle `config.xml` importer. |
-| `ci-webui` | Compile-time embedded dark-mode Cockpit WebUI (`index.html`, `style.css`, `app.js`, `favicon.svg`, `manifest.json`) pre-compressed with Brotli/Gzip, SHA-256 `ETag`, `304 Not Modified`, and SPA fallback — includes KPI strip, grid/table views, view rename & batch-move drawer, slide-over job editor with multi-channel notification picker, parameterized build trigger, build history, immersive ANSI-colored live log terminal, `?build=<id>` deep linking, global activity feed, collapsible admin section (SSH targets, users & RBAC regex preview, notify channels, Jenkins importer), custom dark checkboxes & confirm modal, and password change. |
+| `ci-frontend` | Pure-Rust **Leptos 0.8 CSR** (`wasm32-unknown-unknown`) frontend built with Trunk, sharing domain DTOs directly with `ci-common` — includes login, KPI strip, enlarged view tabs, grid/table views, view rename/delete/batch-move drawer, slide-over job editor with accidental-close dirty guard & multi-channel notification picker, parameterized build trigger, build history, pure-Rust ANSI-colored live log terminal, `?build=<id>` deep linking, global activity feed, collapsible admin section (SSH targets, users & RBAC regex preview, notify channels with test send, Jenkins importer), custom dark checkboxes & confirm modal, and password change. |
+| `ci-webui` | Compile-time embedded Trunk WASM/CSS/HTML/SVG bundle pre-compressed with Brotli/Gzip, `application/wasm` MIME type, SHA-256 `ETag`, `304 Not Modified`, and SPA fallback. |
 | `ci-server` | Single-binary CLI (`anvil`) wiring Axum `0.8`, per-IP auth rate limiter (`20 req / 60s`), JWT + RBAC middleware, GitLab webhook receiver (`POST /api/webhooks/gitlab`), SSE + WebSocket live logs, and graceful shutdown. |
 
 ## CLI Usage
@@ -29,6 +30,10 @@ anvil import-jenkins --db anvil.db --jenkins-home /data/jenkins
 ## Build & Test
 
 ```bash
+# Build pure-Rust Leptos WASM frontend (requires wasm32-unknown-unknown & trunk)
+cd crates/ci-frontend && trunk build --release && cd ../..
+
+# Test and build single-binary server
 cargo test --workspace
 cargo build --release --bin anvil
 ```
