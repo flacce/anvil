@@ -2040,6 +2040,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                     } else {
                         ga.username.clone()
                     };
+                    let range_cls = if ga.has_token && ga.matched_jobs > 0 { "cred-val ok" } else { "cred-val" };
                     view! {
                         <div class="cred-summary">
                             <div class="cred-item">
@@ -2052,7 +2053,7 @@ fn SettingsPage(ctx: AppCtx) -> impl IntoView {
                             </div>
                             <div class="cred-item">
                                 <span class="cred-label">"应用范围"</span>
-                                <span class=if ga.has_token && ga.matched_jobs > 0 { "cred-val ok" } else { "cred-val" }>
+                                <span class=range_cls>
                                     {format!("{} / {} 个 HTTPS 构建流", ga.matched_jobs, total_https)}
                                 </span>
                             </div>
