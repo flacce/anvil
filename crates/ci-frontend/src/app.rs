@@ -1725,13 +1725,19 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                     <tbody>
                                         {list.into_iter().map(|item| {
                                             let st = job_effective_status(&item);
-                                            let pill = if item.active_build_id.is_some() {
+                                            let build_num = if item.active_build_id.is_some() {
+                                                None
+                                            } else {
+                                                item.last_build.as_ref().map(|b| b.build_number)
+                                            };
+                                            let status_txt = if item.active_build_id.is_some() {
                                                 "构建中".to_string()
                                             } else if let Some(ref b) = item.last_build {
-                                                format!("#{} {}", b.build_number, status_label(b.status.as_str()))
+                                                status_label(b.status.as_str()).to_string()
                                             } else {
                                                 status_label(st).to_string()
                                             };
+                                            let kind_s = job_kind_str(item.job.kind);
                                             let j1 = item.job.clone();
                                             let j2 = item.job.clone();
                                             let j3 = item.job.clone();
@@ -1751,10 +1757,20 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                             let https_repo = item.job.git_url.as_deref().and_then(|u| extract_git_https_host(u).map(|h| (u.to_string(), h)));
                                             view! {
                                                 <tr class=row_cls>
-                                                    <td class="col-status"><span class=format!("status-pill {st}")>{pill}</span></td>
+                                                    <td class="col-status">
+                                                        <span class=format!("status-pill {st}")>
+                                                            {build_num.map(|n| view! { <span class="st-num">{format!("#{n}")}</span> })}
+                                                            <span>{status_txt}</span>
+                                                        </span>
+                                                    </td>
                                                     <td class="col-name">
-                                                        <div class="job-name-title" title=item.job.name.clone()>{item.job.name.clone()}</div>
-                                                        {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
+                                                        <div class="job-name-cell">
+                                                            <span class=format!("kind-dot {kind_s}") aria-hidden="true"></span>
+                                                            <div class="job-name-stack">
+                                                                <div class="job-name-title" title=item.job.name.clone()>{item.job.name.clone()}</div>
+                                                                {(!desc.is_empty()).then(|| view! { <div class="muted xs table-desc" title=desc.clone()>{desc.clone()}</div> })}
+                                                            </div>
+                                                        </div>
                                                     </td>
                                                     <td class="col-view">
                                                         <div class="view-chips-cell">
@@ -1765,12 +1781,15 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                                     <span
                                                                         class=if admin { "meta-chip view-chip editable" } else { "meta-chip view-chip" }
                                                                         on:click=move |_| if admin { ctx.open_views_drawer(Some(j_click.id), v_arg.clone()); }
-                                                                    >{single_v}</span>
+                                                                    >
+                                                                        <span class="view-hash" aria-hidden="true">"#"</span>
+                                                                        <span>{single_v}</span>
+                                                                    </span>
                                                                 }
                                                             }).collect_view()}
                                                         </div>
                                                     </td>
-                                                    <td class="col-kind"><span class=format!("meta-chip kind-{}", job_kind_str(item.job.kind))>{job_kind_str(item.job.kind)}</span></td>
+                                                    <td class="col-kind"><span class=format!("meta-chip kind-{kind_s}")>{kind_s}</span></td>
                                                     <td class="col-branch">
                                                         {if has_git {
                                                             view! {
@@ -1806,18 +1825,30 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                     </td>
                                                     <td class="col-last">
                                                         {match (last_time, last_by) {
-                                                            (Some(t), Some(by)) => view! {
-                                                                <div class="last-build-cell">
-                                                                    <span class="last-build-time">{t}</span>
-                                                                    <span class="last-build-by">{by}</span>
-                                                                </div>
-                                                            }.into_any(),
+                                                            (Some(t), Some(by)) => {
+                                                                let initial = by.chars().next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_else(|| "?".to_string());
+                                                                view! {
+                                                                    <div class="last-build-cell">
+                                                                        <span class="last-build-time">
+                                                                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                                                                                <circle cx="8" cy="8" r="6"/>
+                                                                                <path d="M8 4.8V8l2.2 1.4"/>
+                                                                            </svg>
+                                                                            <span>{t}</span>
+                                                                        </span>
+                                                                        <span class="last-build-by">
+                                                                            <span class="mini-avatar" aria-hidden="true">{initial}</span>
+                                                                            <span>{by}</span>
+                                                                        </span>
+                                                                    </div>
+                                                                }.into_any()
+                                                            }
                                                             _ => view! { <span class="muted xs">"—"</span> }.into_any(),
                                                         }}
                                                     </td>
                                                     <td class="col-dur num">
                                                         {match last_dur {
-                                                            Some(d) => view! { <span class="dur-val">{d}</span> }.into_any(),
+                                                            Some(d) => view! { <span class="dur-pill">{d}</span> }.into_any(),
                                                             None => view! { <span class="muted xs">"—"</span> }.into_any(),
                                                         }}
                                                     </td>
@@ -1830,11 +1861,13 @@ fn PipelinesPage(ctx: AppCtx) -> impl IntoView {
                                                                 on:click=move |_| ctx.arm_or_trigger_build(j1.clone())
                                                             >{move || if ctx.armed_build_job.get() == Some(j1_id) { "确认构建?" } else { "构建" }}</button>
                                                             }}
-                                                            {let j_log_id = item.job.id; log_target.map(|bid| view! {
-                                                                <button class="btn ghost xs" on:click=move |_| ctx.open_log(bid, Some(j_log_id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
-                                                            })}
-                                                            <button class="btn ghost xs" on:click=move |_| ctx.open_history(j2.clone())>"历史"</button>
-                                                            {admin.then(|| view! { <button class="btn ghost xs" on:click=move |_| ctx.open_job_drawer(Some(j3.clone()))>"编辑"</button> })}
+                                                            <div class="op-group">
+                                                                {let j_log_id = item.job.id; log_target.map(|bid| view! {
+                                                                    <button class="op-btn" on:click=move |_| ctx.open_log(bid, Some(j_log_id), log_name.clone(), log_num, log_st.clone())>"日志"</button>
+                                                                })}
+                                                                <button class="op-btn" on:click=move |_| ctx.open_history(j2.clone())>"历史"</button>
+                                                                {admin.then(|| view! { <button class="op-btn" on:click=move |_| ctx.open_job_drawer(Some(j3.clone()))>"编辑"</button> })}
+                                                            </div>
                                                         </div>
                                                     </td>
                                                 </tr>
