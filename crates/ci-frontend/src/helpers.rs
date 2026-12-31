@@ -127,7 +127,7 @@ pub fn diff_job_requests(orig_json: &str, cur: &UpsertJobRequest) -> Vec<&'stati
     if orig.ssh_target_id != cur.ssh_target_id {
         changed.push("SSH 目标");
     }
-    if orig.params != cur.params {
+    if serde_json::to_string(&orig.params).ok() != serde_json::to_string(&cur.params).ok() {
         changed.push("构建参数");
     }
     if orig.days_to_keep != cur.days_to_keep
