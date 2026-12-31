@@ -111,12 +111,35 @@ pub async fn get_text(path: &str, token: &str) -> Result<String, String> {
     Ok(text)
 }
 
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn code_or_zero(&self) -> u16 {
+        self.status.unwrap_or(0)
+    }
+}
+
 pub async fn send_json<B: Serialize, T: DeserializeOwned>(
     method: &str,
     path: &str,
     token: &str,
     body: &B,
 ) -> Result<T, String> {
+    send_json_detailed(method, path, token, body)
+        .await
+        .map_err(|e| e.message)
+}
+
+pub async fn send_json_detailed<B: Serialize, T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &B,
+) -> Result<T, ApiError> {
     let builder = match method {
         "PUT" => Request::put(path),
         "DELETE" => Request::delete(path),
@@ -126,19 +149,37 @@ pub async fn send_json<B: Serialize, T: DeserializeOwned>(
     if !token.is_empty() {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let raw = serde_json::to_string(body).map_err(|e| format!("序列化失败: {e}"))?;
+    let raw = serde_json::to_string(body).map_err(|e| ApiError {
+        status: None,
+        message: format!("序列化失败: {e}"),
+    })?;
     let resp = req
         .body(raw)
-        .map_err(|e| format!("构建请求失败: {e}"))?
+        .map_err(|e| ApiError {
+            status: None,
+            message: format!("构建请求失败: {e}"),
+        })?
         .send()
         .await
-        .map_err(|e| format!("网络请求失败: {e}"))?;
+        .map_err(|e| ApiError {
+            status: None,
+            message: format!("网络请求失败: {e}"),
+        })?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+    let text = resp.text().await.map_err(|e| ApiError {
+        status: Some(status),
+        message: format!("读取响应失败: {e}"),
+    })?;
     if !(200..300).contains(&status) {
-        return Err(parse_err_text(status, &text));
+        return Err(ApiError {
+            status: Some(status),
+            message: parse_err_text(status, &text),
+        });
     }
-    serde_json::from_str(&text).map_err(|e| format!("解析响应失败: {e}"))
+    serde_json::from_str(&text).map_err(|e| ApiError {
+        status: Some(status),
+        message: format!("解析响应失败: {e}"),
+    })
 }
 
 pub async fn send_empty(

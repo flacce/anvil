@@ -18,11 +18,14 @@ use web_sys::{EventSource, HtmlElement, KeyboardEvent, MessageEvent};
 use crate::ansi::{ansi_to_html, classify_line, strip_ansi};
 use crate::api::{
     copy_to_clipboard, download_text_file, encode_uri_component, get_json, get_text, local_get,
-    local_remove, local_set, origin, query_param, send_empty, send_json,
+    local_remove, local_set, origin, query_param, send_empty, send_json, send_json_detailed,
 };
 use crate::helpers::{
     build_status_str, count_pattern_matches, fmt_duration, fmt_rel_time, fmt_uptime,
     job_effective_status, job_kind_str, status_label, unique_views,
+};
+use crate::login_fx::{
+    AuthState, CadenceMeter, FIELD_H, FIELD_W, ParallaxState, grain_data_url, render_ambient_field,
 };
 
 #[derive(Clone)]
@@ -234,10 +237,27 @@ struct AppCtx {
     toast_seq: RwSignal<u64>,
 }
 
-// Global non-Send storage for browser-only handles (EventSource & confirm callback)
+// Global non-Send storage for browser-only handles (EventSource, confirm callback, login FX state)
 thread_local! {
     static ACTIVE_ES: std::cell::RefCell<Option<EventSource>> = const { std::cell::RefCell::new(None) };
     static PENDING_CONFIRM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static LOGIN_TICK: std::cell::RefCell<Option<(i32, Closure<dyn FnMut()>)>> = const { std::cell::RefCell::new(None) };
+    static LOGIN_PARALLAX: std::cell::RefCell<ParallaxState> = const { std::cell::RefCell::new(ParallaxState { cur_x: 0.0, cur_y: 0.0 }) };
+    static LOGIN_TARGET_PTR: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    static LOGIN_CADENCE: std::cell::RefCell<CadenceMeter> = std::cell::RefCell::new(CadenceMeter::default());
+    static LOGIN_FOCUS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    static LOGIN_DISTURB: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    static LOGIN_TIME: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+fn stop_login_tick() {
+    LOGIN_TICK.with(|slot| {
+        if let Some((id, _closure)) = slot.borrow_mut().take()
+            && let Some(w) = web_sys::window()
+        {
+            w.clear_interval_with_handle(id);
+        }
+    });
 }
 
 impl AppCtx {
@@ -858,36 +878,233 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let err_msg = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
+    let auth_state = RwSignal::new(AuthState::Idle);
+    let wave_path = RwSignal::new(CadenceMeter::default().svg_path(AuthState::Idle));
+
+    let shell_ref = NodeRef::<leptos::html::Div>::new();
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let grain_style = format!("--grain-url: {};", grain_data_url());
+
+    // Reset per-mount login FX state cleanly.
+    LOGIN_PARALLAX.with(|p| *p.borrow_mut() = ParallaxState::default());
+    LOGIN_TARGET_PTR.with(|p| p.set((0.0, 0.0)));
+    LOGIN_CADENCE.with(|c| *c.borrow_mut() = CadenceMeter::default());
+    LOGIN_FOCUS.with(|f| f.set(0.0));
+    LOGIN_DISTURB.with(|d| d.set(0.0));
+    LOGIN_TIME.with(|t| t.set(0.0));
+
+    // Low-frequency ambient field + cadence tick (~6 Hz); CSS handles blur/interpolation.
+    Effect::new(move |_| {
+        stop_login_tick();
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+
+        // Paint the first deterministic frame immediately.
+        if let Some(canvas) = canvas_ref.get() {
+            render_ambient_field(&canvas, 0.0, 0.0, 0.0, AuthState::Idle, 0.0, 0.0);
+        }
+
+        let reduced = win
+            .match_media("(prefers-reduced-motion: reduce)")
+            .ok()
+            .flatten()
+            .map(|m| m.matches())
+            .unwrap_or(false);
+        if reduced {
+            return;
+        }
+
+        let tick_fn = Closure::<dyn FnMut()>::new(move || {
+            let state = auth_state.get_untracked();
+            let t = LOGIN_TIME.with(|c| {
+                let next = c.get() + 0.18;
+                c.set(next);
+                next
+            });
+            let (tx, ty) = LOGIN_TARGET_PTR.with(|c| c.get());
+            let (px, py) = LOGIN_PARALLAX.with(|p| p.borrow_mut().step(tx, ty, 0.22));
+            let d = LOGIN_DISTURB.with(|c| {
+                let cur = c.get();
+                if cur > 0.005 {
+                    c.set((cur * 0.86).max(0.0));
+                }
+                cur
+            });
+            let focus = LOGIN_FOCUS.with(|c| c.get());
+
+            if let Some(canvas) = canvas_ref.get_untracked() {
+                render_ambient_field(&canvas, t, focus, d, state, px, py);
+            }
+
+            let path = LOGIN_CADENCE.with(|c| {
+                let mut meter = c.borrow_mut();
+                meter.decay(state);
+                meter.svg_path(state)
+            });
+            wave_path.set(path);
+        });
+
+        if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick_fn.as_ref().unchecked_ref(),
+            160,
+        ) {
+            LOGIN_TICK.with(|slot| *slot.borrow_mut() = Some((id, tick_fn)));
+        }
+
+        on_cleanup(stop_login_tick);
+    });
+
+    // Pointer move updates CSS custom properties directly without triggering VDOM re-renders.
+    let on_pointer_move = move |ev: web_sys::PointerEvent| {
+        let Some(el) = shell_ref.get_untracked() else {
+            return;
+        };
+        let rect = el.get_bounding_client_rect();
+        let w = rect.width().max(1.0);
+        let h = rect.height().max(1.0);
+        let nx = (((ev.client_x() as f64 - rect.left()) / w) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        let ny = (((ev.client_y() as f64 - rect.top()) / h) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        LOGIN_TARGET_PTR.with(|p| p.set((nx, ny)));
+
+        let (px, py) = LOGIN_PARALLAX.with(|p| p.borrow_mut().step(nx, ny, 0.28));
+        let gx = ((px + 1.0) * 50.0).clamp(0.0, 100.0);
+        let gy = ((py + 1.0) * 50.0).clamp(0.0, 100.0);
+        let style = el.style();
+        let _ = style.set_property("--px", &format!("{px:.4}"));
+        let _ = style.set_property("--py", &format!("{py:.4}"));
+        let _ = style.set_property("--gx", &format!("{gx:.1}%"));
+        let _ = style.set_property("--gy", &format!("{gy:.1}%"));
+    };
+
+    let on_pointer_leave = move |_| {
+        LOGIN_TARGET_PTR.with(|p| p.set((0.0, 0.0)));
+        if let Some(el) = shell_ref.get_untracked() {
+            let style = el.style();
+            let _ = style.set_property("--px", "0");
+            let _ = style.set_property("--py", "0");
+            let _ = style.set_property("--gx", "50%");
+            let _ = style.set_property("--gy", "35%");
+        }
+    };
+
+    let on_pw_keydown = move |ev: KeyboardEvent| {
+        if ev.key().len() == 1 || ev.key() == "Backspace" {
+            let path = LOGIN_CADENCE.with(|c| {
+                let mut meter = c.borrow_mut();
+                meter.record_keydown(js_sys::Date::now());
+                meter.svg_path(auth_state.get_untracked())
+            });
+            wave_path.set(path);
+        }
+    };
+
+    let on_field_focus = move |_| LOGIN_FOCUS.with(|f| f.set(1.0));
+    let on_field_blur = move |_| LOGIN_FOCUS.with(|f| f.set(0.0));
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         err_msg.set(String::new());
-        busy.set(true);
+        auth_state.set(AuthState::Verifying);
+
         let req = LoginRequest {
             username: username.get_untracked().trim().to_string(),
             password: password.get_untracked(),
         };
+
         spawn_local(async move {
-            match send_json::<_, AuthResponse>("POST", "/api/auth/login", "", &req).await {
+            match send_json_detailed::<_, AuthResponse>("POST", "/api/auth/login", "", &req).await {
                 Ok(data) => {
+                    auth_state.set(AuthState::Ok);
+                    LOGIN_DISTURB.with(|d| d.set(0.0));
+                    wave_path.set(LOGIN_CADENCE.with(|c| c.borrow().svg_path(AuthState::Ok)));
+                    if let Some(canvas) = canvas_ref.get_untracked() {
+                        let (px, py) = LOGIN_PARALLAX.with(|p| {
+                            let s = p.borrow();
+                            (s.cur_x, s.cur_y)
+                        });
+                        render_ambient_field(
+                            &canvas,
+                            LOGIN_TIME.with(|c| c.get()),
+                            LOGIN_FOCUS.with(|c| c.get()),
+                            0.0,
+                            AuthState::Ok,
+                            px,
+                            py,
+                        );
+                    }
                     local_set("anvil_token", &data.token);
                     if let Ok(raw) = serde_json::to_string(&data) {
                         local_set("anvil_user", &raw);
                     }
-                    ctx.user.set(Some(data.clone()));
-                    ctx.token.set(data.token);
+                    let token = data.token.clone();
+                    ctx.user.set(Some(data));
+                    // Brief pause so the success physics transition registers before mounting the shell.
+                    if let Some(win) = web_sys::window() {
+                        let cb = Closure::once_into_js(move || {
+                            ctx.token.set(token);
+                        });
+                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            cb.unchecked_ref(),
+                            200,
+                        );
+                    } else {
+                        ctx.token.set(token);
+                    }
                 }
-                Err(e) => err_msg.set(e),
+                Err(e) => {
+                    let code = e.code_or_zero();
+                    let next = AuthState::Rejected { code };
+                    auth_state.set(next);
+                    LOGIN_DISTURB.with(|d| d.set(1.0));
+                    wave_path.set(LOGIN_CADENCE.with(|c| c.borrow().svg_path(next)));
+                    if let Some(canvas) = canvas_ref.get_untracked() {
+                        let (px, py) = LOGIN_PARALLAX.with(|p| {
+                            let s = p.borrow();
+                            (s.cur_x, s.cur_y)
+                        });
+                        render_ambient_field(
+                            &canvas,
+                            LOGIN_TIME.with(|c| c.get()),
+                            LOGIN_FOCUS.with(|c| c.get()),
+                            1.0,
+                            next,
+                            px,
+                            py,
+                        );
+                    }
+                    let hint = next
+                        .error_hint()
+                        .map(|h| format!("{h} · "))
+                        .unwrap_or_default();
+                    err_msg.set(format!("{hint}{}", e.message));
+                }
             }
-            busy.set(false);
         });
     };
 
     view! {
-        <div class="auth-shell">
-            <div class="auth-glow"></div>
-            <form class="auth-card" on:submit=on_submit>
+        <div
+            class="auth-shell"
+            node_ref=shell_ref
+            style=grain_style
+            on:pointermove=on_pointer_move
+            on:pointerleave=on_pointer_leave
+        >
+            <canvas
+                class="auth-field-canvas"
+                node_ref=canvas_ref
+                width=FIELD_W
+                height=FIELD_H
+                aria-hidden="true"
+            ></canvas>
+            <div class="auth-glow" aria-hidden="true"></div>
+            <div class="auth-grain" aria-hidden="true"></div>
+            <form
+                class=move || auth_state.get().card_class()
+                on:submit=on_submit
+            >
+                <div class="auth-card-sheen" aria-hidden="true"></div>
                 <div class="brand-row">
                     <div class="logo-mark">
                         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -908,6 +1125,8 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
                         required
                         prop:value=move || username.get()
                         on:input=move |ev| username.set(event_target_value(&ev))
+                        on:focus=on_field_focus
+                        on:blur=on_field_blur
                     />
                 </div>
                 <div class="field">
@@ -919,10 +1138,27 @@ fn LoginView(ctx: AppCtx) -> impl IntoView {
                         required
                         prop:value=move || password.get()
                         on:input=move |ev| password.set(event_target_value(&ev))
+                        on:keydown=on_pw_keydown
+                        on:focus=on_field_focus
+                        on:blur=on_field_blur
                     />
+                    <div class="auth-wave-wrap" aria-hidden="true">
+                        <svg
+                            class=move || auth_state.get().wave_class()
+                            viewBox="0 0 320 34"
+                            preserveAspectRatio="none"
+                        >
+                            <path class="auth-wave-baseline" d="M0 17 L320 17"></path>
+                            <path class="auth-wave-path" d=move || wave_path.get()></path>
+                        </svg>
+                    </div>
                 </div>
-                <button type="submit" class="btn primary lg full-w" disabled=move || busy.get()>
-                    {move || if busy.get() { "登录中..." } else { "进入控制台" }}
+                <button
+                    type="submit"
+                    class="btn primary lg full-w auth-submit"
+                    disabled=move || auth_state.get().is_busy()
+                >
+                    {move || auth_state.get().button_label()}
                 </button>
                 <p class="form-err">{move || err_msg.get()}</p>
             </form>
